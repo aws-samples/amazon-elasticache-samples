@@ -24,6 +24,12 @@ if [ "$ALLOWED_CIDR" = "0.0.0.0/0" ]; then
   exit 1
 fi
 
+ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text --region "$REGION")"
+SRC_BUCKET="${SOURCE_S3_URI#s3://}"; SRC_BUCKET="${SRC_BUCKET%%/*}"
+if ! aws s3api head-bucket --bucket "$SRC_BUCKET" --expected-bucket-owner "$ACCOUNT_ID" >/dev/null 2>&1; then
+  echo "Refusing to deploy: bucket '$SRC_BUCKET' is not accessible as a bucket owned by account $ACCOUNT_ID." >&2
+  exit 1
+fi
 echo "Deploying ShopMind Demo to $REGION..."
 echo "  Stack: $STACK_NAME"
 echo "  Key Pair: $KEY_PAIR"

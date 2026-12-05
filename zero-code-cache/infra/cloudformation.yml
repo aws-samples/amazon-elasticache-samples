@@ -31,7 +31,7 @@ Parameters:
     Type: String
     AllowedPattern: '^s3://[^/]+/.+\.tar\.gz$'
     ConstraintDescription: Must be an s3:// URI pointing to the app tarball (e.g. s3://my-bucket/shopmind-demo.tar.gz).
-    Description: S3 URI of the ShopMind application tarball to deploy on instance launch.
+    Description: S3 URI of the ShopMind application tarball to deploy on instance launch. The bucket must be owned by the same AWS account as the stack.
   BedrockInferenceProfilePrefix:
     Type: String
     Default: us
@@ -360,8 +360,9 @@ Resources:
           source /home/ec2-user/.shopmind-secrets
 
           # Fetch the application source from S3 (uses the instance role credentials).
+          # --expected-bucket-owner makes the copy fail if the bucket is not owned by this account.
           cd /home/ec2-user
-          aws s3 cp ${SourceS3Uri} /tmp/shopmind-demo.tar.gz
+          aws s3 cp ${SourceS3Uri} /tmp/shopmind-demo.tar.gz --expected-bucket-owner ${AWS::AccountId}
           mkdir -p shopmind-demo
           tar -xzf /tmp/shopmind-demo.tar.gz -C shopmind-demo --strip-components=1
           chown -R ec2-user:ec2-user /home/ec2-user/shopmind-demo

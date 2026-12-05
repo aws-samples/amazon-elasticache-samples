@@ -209,8 +209,9 @@ Open `http://localhost:5173` in your browser.
 Builds the jar locally, uploads to S3, and installs a systemd service on EC2:
 
 ```bash
-./sample-app/deploy-to-ec2.sh
+EC2_INSTANCE_ID=i-xxxxxxxx BUCKET=<bucket-you-own> ./sample-app/deploy-to-ec2.sh
 ```
+`BUCKET` must be owned by your account. Every S3 call passes `--expected-bucket-owner`, so the script fails instead of uploading to (or running a jar from) a bucket owned by someone else. `AWS_PROFILE` and `REGION` (default `us-east-1`) are optional.
 
 The app runs as `ec2-user` under systemd — it survives logout and auto-restarts on reboot.
 
