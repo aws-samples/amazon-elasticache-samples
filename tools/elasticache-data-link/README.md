@@ -401,7 +401,7 @@ complete example.
 |---|---|---|
 | `VpcId`, `SubnetId` | required | where the control-plane instance runs |
 | `DeployVpcId` | `''` | the VPC links deploy into (usually the cache's) |
-| `TemplateBucket` | required | the S3 bucket `release.sh push` uploaded the templates to |
+| `TemplateBucket` | required | the S3 bucket `release.sh push` uploaded the templates to. It must be a private bucket in your own account: `release.sh` checks the owner before uploading |
 | `AccessMode` | `ssm` | `ssm` (no inbound ports), `load-balancer` (your HTTPS load balancer and SSO) or `cidr` (port 3000 open to `AllowedCIDR`) |
 | `LoadBalancerSecurityGroupId`, `UiHostNames` | `''` | load-balancer mode: who may connect, and the host names users open |
 | `AllowedCIDR` | `''` | cidr mode only |

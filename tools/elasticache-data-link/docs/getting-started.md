@@ -114,7 +114,10 @@ export ECDL_TEMPLATE_BUCKET=my-ecdl-templates   # a private bucket in this accou
 `push` also uploads the three link templates to
 `s3://$ECDL_TEMPLATE_BUCKET/templates/<VERSION>/` (or run `./release.sh templates`
 after `./release.sh pin`). Keep the bucket private, with S3 Block Public Access
-on. The control plane creates every link stack from those objects through its
+on. `release.sh` refuses to upload unless the bucket is owned by the account you are
+logged in to (S3 bucket names are global, and the control plane deploys whatever the
+bucket holds); if the bucket is in a different account of yours, set
+`ECDL_TEMPLATE_BUCKET_OWNER=<that account id>`. The control plane creates every link stack from those objects through its
 deploy role and may only read them, so what it can build is exactly what you
 released. A version, once uploaded, is never replaced.
 

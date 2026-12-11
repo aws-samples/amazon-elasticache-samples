@@ -353,6 +353,12 @@ do_push () {
 # link stack from these objects, through its deploy role, and may read but not
 # write the bucket -- so what it can build is exactly what was released. Each
 # version has its own prefix; an uploaded version is never overwritten.
+#
+# The control plane runs whatever is in this bucket, and S3 bucket names are global:
+# another account could own the name and grant yours access to it. So the bucket must
+# belong to the account running this script (or to ECDL_TEMPLATE_BUCKET_OWNER, an
+# account id, if the bucket is deliberately in another account of yours), and every S3
+# call below passes --expected-bucket-owner so it fails rather than touch anyone else's.
 LINK_TEMPLATES="ecdl-broker-quickstart.yaml ecdl-cdc-ecs.yaml ecdl-loader-ecs.yaml"
 # The control plane's own template goes to the same prefix: it is larger than
 # the 51,200 bytes CloudFormation accepts inline, so it is created from S3
@@ -360,7 +366,21 @@ LINK_TEMPLATES="ecdl-broker-quickstart.yaml ecdl-cdc-ecs.yaml ecdl-loader-ecs.ya
 UPLOADED_TEMPLATES="$LINK_TEMPLATES ecdl-control-plane.yaml"
 do_templates () {
   : "${ECDL_TEMPLATE_BUCKET:?set ECDL_TEMPLATE_BUCKET to the TemplateBucket of the control plane}"
-  local f tag dest
+  local f tag dest owner
+  owner="${ECDL_TEMPLATE_BUCKET_OWNER:-${ACCOUNT_ID:-$(aws sts get-caller-identity --query Account --output text 2>/dev/null || true)}}"
+  if [ -z "$owner" ] || [ "$owner" = "None" ]; then
+    echo "ERROR: could not determine which account should own $ECDL_TEMPLATE_BUCKET." >&2
+    echo "  Make sure your AWS credentials work (aws sts get-caller-identity), or set" >&2
+    echo "  ECDL_TEMPLATE_BUCKET_OWNER to the owning account id." >&2
+    exit 1
+  fi
+  if ! aws s3api head-bucket --bucket "$ECDL_TEMPLATE_BUCKET" \
+       --expected-bucket-owner "$owner" >/dev/null 2>&1; then
+    echo "ERROR: bucket '$ECDL_TEMPLATE_BUCKET' does not exist, or is not owned by account $owner." >&2
+    echo "  Refusing to upload: the control plane deploys whatever this bucket holds." >&2
+    echo "  Use a private bucket in your own account, or set ECDL_TEMPLATE_BUCKET_OWNER." >&2
+    exit 1
+  fi
   for f in $UPLOADED_TEMPLATES; do
     tag="$(awk '/^  ImageTag:/{p=1} p&&/^    Default:/{print $2; exit}' "infra/$f")"
     if [ -n "$tag" ] && [ "$tag" != "$VERSION" ]; then
@@ -371,15 +391,17 @@ do_templates () {
   dest="s3://${ECDL_TEMPLATE_BUCKET}/templates/${VERSION}"
   for f in $UPLOADED_TEMPLATES; do
     if aws s3api head-object --bucket "$ECDL_TEMPLATE_BUCKET" \
+         --expected-bucket-owner "$owner" \
          --key "templates/${VERSION}/$f" >/dev/null 2>&1; then
-      if ! aws s3 cp "$dest/$f" - 2>/dev/null | cmp -s - "infra/$f"; then
+      if ! aws s3 cp "$dest/$f" - --expected-bucket-owner "$owner" 2>/dev/null \
+           | cmp -s - "infra/$f"; then
         echo "ERROR: $dest/$f exists with different content; a released version is never replaced" >&2
         exit 1
       fi
       say "template $f already uploaded for ${VERSION}"
       continue
     fi
-    aws s3 cp "infra/$f" "$dest/$f" --only-show-errors
+    aws s3 cp "infra/$f" "$dest/$f" --only-show-errors --expected-bucket-owner "$owner"
     say "uploaded $dest/$f"
   done
 }
