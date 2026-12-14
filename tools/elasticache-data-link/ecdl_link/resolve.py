@@ -144,6 +144,25 @@ _ENGINE_PREFIXES = (
 )
 
 
+# Editions a family's connector cannot capture from. Refused here, at resolve and
+# discovery, rather than after the stacks exist, where they used to fail with a
+# generic "no log position" timeout (review findings MS-5 and OR-4).
+_REFUSED_EDITIONS = {
+    'sqlserver': (
+        ('-ex', ('SQL Server Express has no SQL Server Agent, so change data '
+                 'capture never runs',
+                 'Use Standard or Enterprise edition.')),
+        ('-web', ('SQL Server Web edition does not support change data capture',
+                  'Use Standard or Enterprise edition.')),
+    ),
+    'oracle': (
+        ('-cdb', ('a multitenant (CDB) database is not supported; ECDL captures '
+                  'from non-CDB Oracle only',
+                  'Use a non-CDB Oracle 19c database.')),
+    ),
+}
+
+
 def engine_family(raw):
     """'aurora-mysql' -> 'mysql'. Raises for an engine with no connector."""
     if not raw:
@@ -152,6 +171,12 @@ def engine_family(raw):
     # Longest prefix first so 'aurora-postgresql' does not match 'postgres'.
     for prefix, family in sorted(_ENGINE_PREFIXES, key=lambda p: -len(p[0])):
         if lowered.startswith(prefix):
+            refused = _REFUSED_EDITIONS.get(family)
+            if refused:
+                for suffix, why in refused:
+                    if lowered.endswith(suffix):
+                        raise ResolutionError(
+                            "engine '{}' is not supported: {}".format(raw, why[0]), why[1])
             return family
     raise ResolutionError(
         "engine '{}' is not supported".format(raw),
@@ -225,6 +250,16 @@ def resolve_tables(entries, family, database, schema):
             t_database = (t_database or '').upper() or None
             t_schema = (t_schema or '').upper() or None
             t_table = t_table.upper()
+        if (len(pieces) == 3 and facts['qualify_with'] == 'schema' and database
+                and t_database and t_database.lower() != str(database).lower()):
+            # The loader connects to source.database and Debezium captures
+            # only that database, so a table in another one would be loaded
+            # from the wrong database and never streamed (review MS-3).
+            raise ResolutionError(
+                "table {!r} is in database {!r}, but the link's database is {!r}".format(
+                    entry, t_database, database),
+                'A link captures one {} database. Put tables from another '
+                'database in a link of their own.'.format(facts['label']))
 
         if facts['qualify_with'] == 'database':
             qualified = '{}.{}'.format(t_database, t_table)

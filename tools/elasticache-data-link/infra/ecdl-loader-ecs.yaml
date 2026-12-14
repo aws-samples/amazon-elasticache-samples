@@ -179,7 +179,7 @@ Parameters:
   # digest in one development account, which no other account could pull.
   ImageTag:
     Type: String
-    Default: 0.2.40
+    Default: 0.2.43
     Description: >
       Version tag of the default loader image in this account's ECR, as
       published by ./release.sh push. `./release.sh pin` sets it to
@@ -703,6 +703,17 @@ Resources:
       FilterPattern: '{ $.ecdl_verify = "source" && $.capture_age_seconds >= 0 }'
       MetricTransformations:
         - { MetricNamespace: ECDL/Verify, MetricName: SourceCaptureAgeSeconds, MetricValue: $.capture_age_seconds, Dimensions: [{ Key: Link, Value: $.link }] }
+  # SQL Server: 1 while the database's CDC capture job runs (or is a scheduled
+  # job between runs), 0 when it is stopped, disabled or missing. Absent when
+  # the link user cannot read msdb (capture_job_unreadable).
+  VerifyCaptureJobMetric:
+    Type: AWS::Logs::MetricFilter
+    Condition: Verify
+    Properties:
+      LogGroupName: !Ref LogGroup
+      FilterPattern: '{ $.ecdl_verify = "source" && $.capture_job_running >= 0 }'
+      MetricTransformations:
+        - { MetricNamespace: ECDL/Verify, MetricName: SourceCaptureJobRunning, MetricValue: $.capture_job_running, Dimensions: [{ Key: Link, Value: $.link }] }
 
 Outputs:
   VerifyTaskDefinitionArn:

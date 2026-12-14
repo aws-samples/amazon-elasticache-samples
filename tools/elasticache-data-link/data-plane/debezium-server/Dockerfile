@@ -77,6 +77,7 @@ RUN echo "ec5187d52c6762434a72f4f4d8ca7f56741c6d32a4c3b1e31d4210e058cc2d39  /deb
  && java -cp "/test:/out:$CP" io.debezium.server.redis.EcdlStreamWriterTest \
  && java -cp "/test:/out:$CP" io.debezium.server.redis.EcdlOffsetBackingStoreTest \
  && java -cp "/test:/out:$CP" io.debezium.server.redis.EcdlSchemaHistoryTest \
+ && java -cp "/test:/out:$CP" io.debezium.server.redis.EcdlMySqlTypesConverterTest \
  && if jar tf "$(ls /debezium/debezium-server-*runner.jar)" | grep -q 'io/debezium/server/redis/RedisStreamChangeConsumer.class'; then \
       echo 'the runner jar contains the Redis sink class, so config/lib would not take precedence' >&2; exit 1; fi
 

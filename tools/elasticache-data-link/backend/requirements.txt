@@ -12,4 +12,8 @@ requests==2.34.2
 PyYAML==6.0.3
 psycopg2-binary==2.9.13
 pymysql==1.2.4
+# SQL Server and Oracle catalogues for the deploy preflight; the same
+# versions as the bulk loader (data-plane/bulk-loader/requirements.txt).
+pymssql==2.4.6
+oracledb==26.1.0
 valkey==6.2.0

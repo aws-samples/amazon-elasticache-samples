@@ -248,6 +248,53 @@ heartbeat", and capture is left running. When the deployer cannot read the
 broker (the CLI on a laptop), the deploy succeeds and says capture is
 unverified; watch the `capture-stale` alarm instead.
 
+### SQL Server capture job stopped
+
+On SQL Server the Agent job `cdc.<database>_capture` copies changes from the
+transaction log into the `cdc.*_CT` change tables, and Debezium reads those
+tables. When the job is stopped or disabled, Debezium keeps polling and writing
+heartbeats, `sys.dm_cdc_errors` stays empty, and a deploy still reports capture
+verified, but nothing new reaches the cache. The preflight blocks a deploy
+while the job is stopped, disabled or missing. After deploy, the verify task
+checks it on every run and, when it finds it so, logs
+`ERROR verify: the CDC capture job <name> is not running: ...` in the loader
+log group (`/ecs/ecdl-<link>-loader`) and publishes `ECDL/Verify`
+`SourceCaptureJobRunning` 0 (dimension `Link`). Point your own alerting at
+either; ECDL does not create an alarm for it.
+
+1. Confirm, as the link user or an administrator, in the link's database:
+   ```sql
+   EXEC sys.sp_cdc_help_jobs;
+
+   SELECT j.name, j.enabled, c.continuous,
+          CASE WHEN a.start_execution_date IS NOT NULL AND a.stop_execution_date IS NULL
+               THEN 1 ELSE 0 END AS running
+   FROM msdb.dbo.cdc_jobs c
+   JOIN msdb.dbo.sysjobs j ON j.job_id = c.job_id
+   LEFT JOIN msdb.dbo.sysjobactivity a ON a.job_id = c.job_id
+    AND a.session_id = (SELECT MAX(session_id) FROM msdb.dbo.syssessions)
+   WHERE c.database_id = DB_ID() AND c.job_type = N'capture';
+   ```
+   The second query is the one ECDL runs. `running` reads only the current
+   Agent session, because `sysjobactivity` keeps older sessions' rows with no
+   stop time forever. Reading it needs SELECT on `msdb.dbo.cdc_jobs`,
+   `msdb.dbo.sysjobs` and `msdb.dbo.sysjobactivity`.
+2. Start it. If SQL Server Agent itself is stopped, start Agent first.
+   - Disabled (`enabled` 0): `EXEC msdb.dbo.sp_update_job @job_name = N'<name>', @enabled = 1;`
+     then start it.
+   - Stopped: `EXEC sys.sp_cdc_start_job @job_type = N'capture';`
+   - Missing (no row): `EXEC sys.sp_cdc_add_job @job_type = N'capture';`
+   - Scheduled (`continuous` 0): the cache is updated only after each run.
+     `EXEC sys.sp_cdc_change_job @job_type = N'capture', @continuous = 1;`,
+     then stop and start the job.
+3. Nothing is lost. The changes made while the job was stopped are still in
+   the transaction log: SQL Server does not truncate log records that change
+   data capture has not yet processed, not with log backups and not under the
+   simple recovery model. Once the job runs it captures them, Debezium reads
+   them, and the cache catches up. The log grows while the job is stopped, so
+   watch the log's disk space if it stays stopped long. The alarm returns to OK
+   at the next verify run.
+
 ---
 
 ## Debezium refuses to start: no stored offset
@@ -416,6 +463,23 @@ The sink lag alarm is the end-to-end "the cache is behind the source" signal.
 
 ---
 
+## SQL Server: a schema change needs a new capture instance
+
+A SQL Server change table has the columns its capture instance had when it was
+created. After `ALTER TABLE ... ADD COLUMN c` the change events still carry no
+`c`; a reload or a backfill writes it, and the next captured change, which
+replaces the whole row, removes it again. A filter on `c` would dead-letter every
+change. To capture the new column:
+
+1. `EXEC sys.sp_cdc_enable_table @source_schema = N'dbo', @source_name = N'<t>',
+   @role_name = NULL, @capture_instance = N'dbo_<t>_v2';`
+2. Wait for the Debezium log line `Migrating schema to ...` for the table.
+3. `EXEC sys.sp_cdc_disable_table @source_schema = N'dbo', @source_name = N'<t>',
+   @capture_instance = N'dbo_<t>';` (the old instance; at most two can exist).
+4. `ecdl signal snapshot --tables <t>` to write the new column to every row.
+
+A dropped or renamed column follows the same steps.
+
 ## Truncated tables, dropped tables and partitions
 
 A `TRUNCATE TABLE` at the source deletes the table's rows from the cache. The
@@ -436,6 +500,11 @@ These send no change event, so the cache keeps the rows until you reload them:
   changes as the root table (`publish_via_partition_root`).
 - PostgreSQL `TRUNCATE` when the publication does not publish `truncate` (see
   [prerequisites](prerequisites.md)).
+- SQL Server: a table with change data capture cannot be truncated at all
+  (error 4711). Use `DELETE`, which is captured row by row. If you disable
+  capture to truncate (`sys.sp_cdc_disable_table`, `TRUNCATE`,
+  `sys.sp_cdc_enable_table`), nothing is captured in between: reload the link
+  afterwards.
 
 No alarm fires for them: nothing reaches the broker. After one of these, reload
 the link (`ecdl apply --reload`). `ecdl signal snapshot --tables <t>` rewrites
@@ -540,6 +609,9 @@ formats, the key, the link's filter, renames and computed fields), and compares:
 | `extra` | the cache has a row the source no longer has, or one the filter now drops |
 
 A row the filter drops and the cache does not have is correct, not missing.
+A cache key whose type cannot be read back into a source value (for example a
+float, interval, time or Oracle zoned-timestamp key) is counted in `unchecked_keys` and only
+checked in the source -> cache direction.
 Fields a denormalize rule embeds, `_ecdl_v` and fields the transforms do not
 produce are not compared. Anything wrong is read again 5 and 30 seconds later
 and reported only if it is still wrong, so a row changed during the check, or a
@@ -567,7 +639,13 @@ Results:
   - SQL Server: `SourceCaptureAgeSeconds`, seconds since the Agent capture job
     recorded its last change. The keep-alive writes every 5 minutes, so more
     than 15 minutes (`VERIFY_CAPTURE_STALE_SECONDS`) means the capture job is
-    stopped and nothing new reaches the change tables.
+    stopped and nothing new reaches the change tables. And
+    `SourceCaptureJobRunning`, read from msdb: 1 while the capture job runs
+    (or is a scheduled job between runs), 0 when it is stopped, disabled or
+    missing, with an `ERROR verify:` line naming the fix
+    ([SQL Server capture job stopped](#sql-server-capture-job-stopped)).
+    Without SELECT on the msdb views the line carries
+    `capture_job_unreadable: 1` and no value.
 
 To repair a table the check reports, reload it (`ecdl apply --reload`). To run
 a check now: `aws ecs run-task --cluster ecdl-<link> --task-definition

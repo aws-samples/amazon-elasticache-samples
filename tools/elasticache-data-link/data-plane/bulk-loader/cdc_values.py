@@ -153,7 +153,10 @@ def decimal_text(v, scale=None):
     if not isinstance(v, decimal.Decimal):
         v = decimal.Decimal(str(v))
     if not v.is_finite():
-        return str(v)
+        # SpecialValueDecimal.toString: the enum name (review PG-5).
+        if v.is_nan():
+            return 'NAN'
+        return 'NEGATIVE_INFINITY' if v.is_signed() else 'POSITIVE_INFINITY'
     if scale is not None and scale >= 0 and -v.as_tuple().exponent < scale:
         v = v.quantize(decimal.Decimal(1).scaleb(-scale))
     return format(v, 'f')
@@ -218,13 +221,18 @@ def json_text_compact(v):
     """MySQL JSON as Debezium sends it: the server's text without whitespace.
 
     SELECT returns '{"a": null, "b": [1, 2.5]}'; the binlog event decodes to
-    '{"a":null,"b":[1,2.5]}' with the same key order. Only whitespace outside
-    strings is removed, so numbers and strings keep their exact text.
+    '{"a":null,"b":[1,2.5]}' with the same key order. Whitespace outside strings
+    is removed and strings keep their exact text. A number with a fraction or an
+    exponent is a JSON double, which the binlog formatter writes as
+    Double.toString, or as the exact plain decimal when that has an exponent
+    (review MY-4): 1e20 -> 100000000000000000000, 2.50 -> 2.5.
     """
     if isinstance(v, (bytes, bytearray)):
         v = v.decode('utf-8')
-    out, in_str, esc = [], False, False
-    for ch in str(v):
+    v = str(v)
+    out, in_str, esc, i = [], False, False, 0
+    while i < len(v):
+        ch = v[i]
         if in_str:
             out.append(ch)
             if esc:
@@ -236,8 +244,16 @@ def json_text_compact(v):
         elif ch == '"':
             in_str = True
             out.append(ch)
+        elif ch == '-' or ch.isdigit():
+            j = i + 1
+            while j < len(v) and (v[j].isdigit() or v[j] in '.eE+-'):
+                j += 1
+            out.append(_json_double(v[i:j]))
+            i = j
+            continue
         elif ch not in ' \t\r\n':
             out.append(ch)
+        i += 1
     return ''.join(out)
 
 
@@ -288,6 +304,166 @@ def iso_offset(v):
         v.year, v.month, v.day, v.hour, v.minute, v.second,
         _fraction(v.microsecond, None), zone)
 
+
+
+# SQL Server date/time values read as text (review MS-1, MS-2). pymssql returns
+# microseconds, so the 7th fractional digit of datetime2(7), time(7) and
+# datetimeoffset(7) -- the default precision -- was lost: a loaded key differed
+# from the key CDC writes, and a chunk bound cut off the newest rows. The SQL
+# Server adapter selects these columns as CAST(col AS varchar(40)), which keeps
+# every digit, and these parse that text exactly.
+_MS_TEXT = re.compile(
+    r'\s*(?:(\d{4})-(\d{2})-(\d{2})[ T])?(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?'
+    r'\s*(?:([+-])(\d{2}):(\d{2})|Z)?\s*\Z')
+
+
+def _ms_parts(v):
+    m = _MS_TEXT.match(str(v))
+    if not m:
+        raise ValueError('not a SQL Server date/time text: %r' % (v,))
+    y, mo, d, hh, mi, ss, frac, sign, oh, om = m.groups()
+    nanos = int(((frac or '') + '000000000')[:9])
+    return y, mo, d, int(hh), int(mi), int(ss), nanos, frac or '', sign, oh, om
+
+
+def _ms_epoch_nanos(v):
+    y, mo, d, hh, mi, ss, nanos = _ms_parts(v)[:7]
+    days = (datetime.date(int(y), int(mo), int(d)) - _EPOCH_DATE).days
+    return ((days * 86400 + hh * 3600 + mi * 60 + ss) * 1000000000) + nanos
+
+
+def _ms_time_nanos(v):
+    _y, _mo, _d, hh, mi, ss, nanos = _ms_parts(v)[:7]
+    return (hh * 3600 + mi * 60 + ss) * 1000000000 + nanos
+
+
+def ms_text_epoch(unit):
+    """datetime2 text -> epoch millis, micros or nanos (floor, as Java does)."""
+    div = {'millis': 1000000, 'micros': 1000, 'nanos': 1}[unit]
+    return lambda v: str(_ms_epoch_nanos(v) // div)
+
+
+def ms_text_time(unit):
+    """time text -> millis, micros or nanos past midnight."""
+    div = {'millis': 1000000, 'micros': 1000, 'nanos': 1}[unit]
+    return lambda v: str(_ms_time_nanos(v) // div)
+
+
+def ms_text_offset(v):
+    """datetimeoffset text -> ISO_OFFSET_DATE_TIME, as iso_offset() writes it."""
+    y, mo, d, hh, mi, ss, _nanos, frac, sign, oh, om = _ms_parts(v)
+    frac = frac.rstrip('0')
+    zone = 'Z' if not sign or (oh == '00' and om == '00') else '%s%s:%s' % (sign, oh, om)
+    return '%s-%s-%sT%02d:%02d:%02d%s%s' % (y, mo, d, hh, mi, ss,
+                                           '.' + frac if frac else '', zone)
+
+
+def sqlserver_text_column(col):
+    """Is this SQL Server column read as text (sub-millisecond date/time)?"""
+    t = str(col.get('type') or '').lower()
+    p = col.get('precision')
+    return t in ('datetime2', 'time', 'datetimeoffset') and (p is None or int(p) > 3)
+
+
+# Oracle types whose loaded text differed from CDC's (review OR-3, M9).
+_DAYS_PER_MONTH_AVG = 365.25 / 12.0          # io.debezium.time.MicroDuration
+_ORA_TSTZ_TEXT = re.compile(
+    r'\s*(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?\s*([+-])(\d{2}):(\d{2})\s*\Z')
+
+
+def _java_long(x):
+    """(long) of a Java double: truncation toward zero."""
+    return int(x)
+
+
+def _micro_duration(years, months, days, hours, minutes, seconds, micros=0):
+    """MicroDuration.durationMicros, with Java's double arithmetic."""
+    number_of_days = ((years * 12) + months) * _DAYS_PER_MONTH_AVG + days
+    number_of_seconds = (((number_of_days * 24 + hours) * 60) + minutes) * 60 + seconds
+    return _java_long(number_of_seconds * 1e6 + micros)
+
+
+def ora_interval_ds(v):
+    """INTERVAL DAY TO SECOND (a timedelta) as MicroDuration microseconds."""
+    total = _delta_micros(v)
+    sign = -1 if total < 0 else 1
+    total = abs(total)
+    days, rest = divmod(total, 86400 * 1000000)
+    hours, rest = divmod(rest, 3600 * 1000000)
+    minutes, rest = divmod(rest, 60 * 1000000)
+    seconds, micros = divmod(rest, 1000000)
+    return str(_micro_duration(0, 0, sign * days, sign * hours, sign * minutes,
+                               float(sign * seconds), sign * micros))
+
+
+def ora_interval_ym(v):
+    """INTERVAL YEAR TO MONTH as MicroDuration microseconds (30.4375-day months)."""
+    years = getattr(v, 'years', None)
+    months = getattr(v, 'months', None)
+    if years is None:
+        years, months = v
+    return str(_micro_duration(int(years), int(months), 0, 0, 0, 0.0))
+
+
+def ora_tstz_text(width):
+    """TIMESTAMP WITH TIME ZONE, read as text with its offset (the driver drops the
+    zone), as ZonedTimestamp writes it: the column's fixed fraction width, 'Z' for
+    +00:00."""
+    def fmt(v):
+        m = _ORA_TSTZ_TEXT.match(str(v))
+        if not m:
+            raise ValueError('not an Oracle TIMESTAMP WITH TIME ZONE text: %r' % (v,))
+        y, mo, d, hh, mi, ss, frac, sign, oh, om = m.groups()
+        digits = ((frac or '') + '000000000')[:9]
+        if width and 1 <= int(width) <= 9:
+            fraction = '.' + digits[:int(width)]
+        else:
+            fraction = digits.rstrip('0')
+            fraction = '.' + fraction if fraction else ''
+        zone = 'Z' if (oh, om) == ('00', '00') else '%s%s:%s' % (sign, oh, om)
+        return '%s-%s-%sT%s:%s:%s%s%s' % (y, mo, d, hh, mi, ss, fraction, zone)
+    return fmt
+
+
+def oracle_text_column(col):
+    """Is this Oracle column read as text (TIMESTAMP WITH TIME ZONE)?"""
+    t = str(col.get('type') or '').lower()
+    return t.startswith('timestamp') and 'time zone' in t and 'local' not in t
+
+
+# MySQL spatial types (review MY-6). The driver returns MySQL's internal bytes: a
+# 4-byte little-endian SRID, then the WKB. Debezium sends a Geometry struct
+# {wkb, srid} (srid null when 0; BinlogGeometry.fromBytes), and POINT as a Point
+# struct with x and y as well. The sink stores a struct as sorted compact JSON.
+_MYSQL_GEOMETRY = {'geometry', 'linestring', 'polygon', 'multipoint', 'multilinestring',
+                   'multipolygon', 'geometrycollection', 'geomcollection'}
+
+
+def mysql_geometry(point=False):
+    def fmt(v):
+        raw = bytes(v)
+        srid = int.from_bytes(raw[:4], 'little')
+        wkb = raw[4:]
+        parts = {'srid': 'null' if srid == 0 else str(srid),
+                 'wkb': json.dumps(base64.b64encode(wkb).decode('ascii'))}
+        if point and len(wkb) == 21:
+            order = '<' if wkb[0] else '>'
+            x, y = struct.unpack(order + 'dd', wkb[5:21])
+            parts['x'] = java_double(x)
+            parts['y'] = java_double(y)
+        return '{' + ','.join('"%s":%s' % (k, parts[k]) for k in sorted(parts)) + '}'
+    return fmt
+
+
+def _json_double(token):
+    """A JSON number from MySQL's text as the binlog formatter writes a double:
+    Double.toString, or the exact plain decimal when that has an exponent (MY-4)."""
+    if not any(c in token for c in '.eE'):
+        return token                          # an integer: kept as it is
+    text = java_double(float(token))
+    if 'E' not in text:
+        return text
+    return format(decimal.Decimal(float(token)), 'f')
 
 # MySQL zero dates. pymysql returns '0000-00-00' (or '2024-00-15') as a string,
 # which no date formatter can read, so one such value used to fail the whole
@@ -565,10 +741,17 @@ def _mysql(col):
         return b64
     if t == 'json':
         return json_text_compact
+    if t == 'point':
+        return mysql_geometry(point=True)
+    if t in _MYSQL_GEOMETRY:
+        return mysql_geometry()
     if t in ('decimal', 'numeric'):
         return _decimal(col.get('scale'))
     if t == 'float':
-        return java_float
+        # FLOAT is FLOAT32 in CDC (Float.toString); FLOAT(M,D) is FLOAT64,
+        # the float widened (Double.toString). The loader reads both as
+        # `col + 0e0` (MySQLAdapter._sql), the exact float as a double.
+        return java_double if col.get('scale') is not None else java_float
     if t in ('double', 'real'):
         return java_double
     return None
@@ -588,7 +771,48 @@ def _pg_array_element(udt, p):
         return _by_precision(p, epoch_millis, epoch_micros), True
     if udt == '_timestamptz':
         return (lambda v: iso_utc(v, 6 if p is None else int(p) or None)), False
+    # Numbers as Jackson writes them, numeric as plain decimal strings (PG-3).
+    if udt == '_float4':
+        return java_float, True
+    if udt == '_float8':
+        return java_double, True
+    if udt == '_numeric':
+        return decimal_text, False
+    # uuid elements as text, bytea as base64 strings (PG-4).
+    if udt == '_uuid':
+        return str, False
+    if udt == '_bytea':
+        return b64, False
     return None, None
+
+
+def pg_array_text(v):
+    """An array psycopg2 returned as PostgreSQL's text, '{a,"b c",NULL}', as a
+    JSON array of strings: how Debezium sends an enum or other text-like array
+    (review PG-4)."""
+    s = str(v)
+    if not (s.startswith('{') and s.endswith('}')):
+        raise ValueError('not a PostgreSQL array text: %r' % (v,))
+    items, i, body = [], 0, s[1:-1]
+    if not body:
+        return '[]'
+    while i <= len(body):
+        if i < len(body) and body[i] == '"':
+            j, buf = i + 1, []
+            while body[j] != '"':
+                if body[j] == '\\':
+                    j += 1
+                buf.append(body[j])
+                j += 1
+            items.append(json.dumps(''.join(buf), ensure_ascii=False))
+            i = j + 2
+        else:
+            j = body.find(',', i)
+            j = len(body) if j < 0 else j
+            element = body[i:j]
+            items.append('null' if element == 'NULL' else json.dumps(element, ensure_ascii=False))
+            i = j + 1
+    return '[' + ','.join(items) + ']'
 
 
 _PG_OMITTED_ARRAYS = ('_money', '_interval', '_varbit')
@@ -601,13 +825,21 @@ def _pg_typmod_precision(col):
 
 
 def _postgresql(col):
+    if col.get('generated'):
+        # pgoutput (PostgreSQL 13-16) sends no generated column (review PG-1).
+        return omitted
     t, p = col['type'], col.get('precision')
     udt = str(col.get('udt') or '').lower()
     if t == 'array':
         if udt in _PG_OMITTED_ARRAYS:
             return omitted
         element, numeric = _pg_array_element(udt, _pg_typmod_precision(col))
-        return pg_array(element, numeric) if element else None
+        if element:
+            return pg_array(element, numeric)
+        if col.get('enum_array'):
+            # psycopg2 has no caster for an enum array: it arrives as server text.
+            return lambda v: pg_array_text(v) if isinstance(v, str) else json_compact(v)
+        return None
     if udt == 'hstore':
         return pg_hstore
     if t == 'bit' or t == 'bit varying':
@@ -646,6 +878,12 @@ def _postgresql(col):
 
 def _sqlserver(col):
     t, p = col['type'], col.get('precision')
+    if col.get('as_text'):
+        # Read as text by the adapter (sqlserver_text_column): every digit kept.
+        if t == 'datetimeoffset':
+            return ms_text_offset
+        unit = _by_precision(p, 'millis', 'micros', 'nanos', default=7)
+        return ms_text_time(unit) if t == 'time' else ms_text_epoch(unit)
     if t == 'date':
         return epoch_days
     if t == 'time':
@@ -678,7 +916,16 @@ def _oracle(col):
     if t.startswith('timestamp') and 'time zone' not in t:
         return _by_precision(p, epoch_millis, epoch_micros, epoch_nanos)
     if t.startswith('timestamp') and 'local time zone' in t:
-        return iso_utc
+        # ZonedTimestamp in UTC at the column's fixed fraction width (OR-3).
+        width = int(p) if p else None
+        return lambda v: iso_utc(v, width)
+    if t.startswith('timestamp') and 'time zone' in t:
+        # Read as text by OracleAdapter (oracle_text_column); the driver drops the zone.
+        return ora_tstz_text(int(p) if p else None) if col.get('as_text') else None
+    if t.startswith('interval day'):
+        return ora_interval_ds
+    if t.startswith('interval year'):
+        return ora_interval_ym
     if t in ('raw', 'long raw', 'blob'):
         return b64
     if t == 'number':
@@ -719,7 +966,7 @@ _PG_PLAIN = {
     'macaddr8', 'int4range', 'int8range', 'numrange', 'tsrange', 'tstzrange',
     'daterange', 'xml'}
 _PG_PLAIN_UDT = {'citext', 'ltree', '_int2', '_int4', '_int8', '_text', '_varchar',
-                 '_bpchar', '_bool', '_uuid', '_float8', '_float4', '_numeric'}
+                 '_bpchar', '_bool'}
 
 
 def unverified_columns(engine, columns):
@@ -764,3 +1011,174 @@ def row_encoder(engine, columns):
 def generic_encoder(row):
     """For a source whose column types could not be read."""
     return {str(k): ('' if v is None else text(v)) for k, v in row.items()}
+
+
+# ── a key's text back to the source value ────────────────────────────────────
+# The verify task samples keys from the cache and reads each one's row from the
+# source (verify.TableCheck.chunk_value_of_key). A key holds the chunk column's
+# value as the formatters above write it, which is not always the SQL value: a
+# MySQL DATE is epoch days, a SQL Server datetime2(7) epoch nanoseconds. Binding
+# that text as it is compared a date with a number, which failed the query or
+# matched no row (and so reported a row that exists as "should be gone").
+
+class _Undecodable(object):
+    def __repr__(self):
+        return 'UNDECODABLE'
+
+
+# decode_key_text's answer for a key text that cannot be turned back safely.
+UNDECODABLE = _Undecodable()
+
+# text() under another name: decode_key_text's argument `text` hides it.
+_plain_text = text
+
+_KEY_INT_TYPES = {
+    'mysql': {'tinyint', 'smallint', 'mediumint', 'int', 'integer', 'bigint', 'year'},
+    'postgresql': {'smallint', 'integer', 'bigint', 'int2', 'int4', 'int8', 'oid'},
+    'sqlserver': {'tinyint', 'smallint', 'int', 'bigint'},
+}
+_KEY_DECIMAL_TYPES = {
+    'mysql': {'decimal', 'numeric'},
+    'postgresql': {'numeric', 'decimal'},
+    'sqlserver': {'decimal', 'numeric', 'money', 'smallmoney'},
+}
+_KEY_TEXT_TYPES = {
+    'mysql': {'char', 'varchar', 'tinytext', 'text', 'mediumtext', 'longtext', 'enum', 'set'},
+    'postgresql': {'text', 'character varying', 'character', 'varchar', 'char', 'bpchar',
+                   'citext', 'name', '"char"', 'uuid'},
+    'sqlserver': {'char', 'varchar', 'nchar', 'nvarchar', 'text', 'ntext', 'sysname',
+                  'uniqueidentifier'},
+    'oracle': {'varchar2', 'nvarchar2', 'char', 'nchar', 'varchar'},
+}
+_KEY_INT_TEXT = re.compile(r'-?[0-9]+\Z')
+_KEY_ISO_UTC = re.compile(r'(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z\Z')
+_KEY_BASE64 = re.compile(r'(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?\Z')
+_KEY_BINARY_TYPES = {
+    'mysql': {'binary', 'varbinary'},
+    'postgresql': {'bytea'},
+    'sqlserver': {'binary', 'varbinary'},
+    'oracle': {'raw'},
+}
+_UNIT_NANOS = {'millis': 1000000, 'micros': 1000, 'nanos': 1}
+
+
+def _key_epoch_unit(engine, t, p):
+    """'millis', 'micros' or 'nanos' of a zoneless date/time key, else None.
+    The same precision rules as the formatters above (_mysql, _postgresql,
+    _sqlserver, _oracle); the round-trip guard confirms the choice."""
+    if engine == 'mysql' and t == 'datetime':
+        return _by_precision(p, 'millis', 'micros', default=0)
+    if engine == 'postgresql' and t in ('timestamp', 'timestamp without time zone'):
+        return _by_precision(p, 'millis', 'micros')
+    if engine == 'sqlserver':
+        if t in ('datetime', 'smalldatetime'):
+            return 'millis'
+        if t == 'datetime2':
+            return _by_precision(p, 'millis', 'micros', 'nanos', default=7)
+    if engine == 'oracle':
+        if t == 'date':
+            return 'millis'
+        if t.startswith('timestamp') and 'time zone' not in t:
+            return _by_precision(p, 'millis', 'micros', 'nanos')
+    return None
+
+
+def _key_epoch_nanos(key_text, unit):
+    if not _KEY_INT_TEXT.match(key_text):
+        raise ValueError(key_text)
+    return int(key_text) * _UNIT_NANOS[unit]
+
+
+def _key_candidate(engine, column, t, key_text):
+    p = column.get('precision')
+    if engine == 'sqlserver' and column.get('as_text'):
+        # The adapter reads CAST(col AS varchar(40)); bind that same text and
+        # SQL Server converts it to the column's type with every digit.
+        if t != 'datetime2':
+            return UNDECODABLE                  # time, datetimeoffset: rare as keys
+        unit = _by_precision(p, 'millis', 'micros', 'nanos', default=7)
+        days, rest = divmod(_key_epoch_nanos(key_text, unit), 86400 * 1000000000)
+        seconds, nanos = divmod(rest, 1000000000)
+        day = _EPOCH_DATE + datetime.timedelta(days=days)
+        width = 7 if p is None else int(p)
+        out = '%04d-%02d-%02d %02d:%02d:%02d' % (day.year, day.month, day.day, seconds // 3600,
+                                                  seconds // 60 % 60, seconds % 60)
+        return out + ('.' + ('%09d' % nanos)[:width] if width > 0 else '')
+    if t in _KEY_INT_TYPES.get(engine, ()) or (
+            engine == 'oracle' and t == 'number' and column.get('scale') is not None
+            and int(column['scale']) == 0):
+        if not _KEY_INT_TEXT.match(key_text):
+            return UNDECODABLE
+        return int(key_text)
+    if t in _KEY_DECIMAL_TYPES.get(engine, ()) or (engine == 'oracle' and t == 'number'):
+        return decimal.Decimal(key_text)
+    if t in _KEY_TEXT_TYPES.get(engine, ()):
+        return key_text
+    if engine == 'postgresql' and t == 'user-defined':
+        # An enum (or citext): text. One with a formatter (hstore) is not.
+        return key_text if _postgresql(column) is None else UNDECODABLE
+    if t == 'date' and engine in ('mysql', 'postgresql', 'sqlserver'):
+        if not _KEY_INT_TEXT.match(key_text):
+            return UNDECODABLE
+        return _EPOCH_DATE + datetime.timedelta(days=int(key_text))
+    unit = _key_epoch_unit(engine, t, p)
+    if unit is not None:
+        nanos = _key_epoch_nanos(key_text, unit)
+        if nanos % 1000:
+            return UNDECODABLE                  # a datetime holds microseconds at most
+        return _EPOCH + datetime.timedelta(microseconds=nanos // 1000)
+    # Zoned timestamps, written as ISO UTC (iso_utc). The MySQL loader session
+    # is UTC (time_zone '+00:00'), so a naive UTC value compares as stored;
+    # PostgreSQL gets the zone with it.
+    if (engine == 'mysql' and t == 'timestamp') or (
+            engine == 'postgresql' and t in ('timestamptz', 'timestamp with time zone')):
+        m = _KEY_ISO_UTC.match(key_text)
+        if not m:
+            return UNDECODABLE
+        y, mo, d, h, mi, s, frac = m.groups()
+        frac = (frac or '').ljust(6, '0')
+        if len(frac) > 6 and frac[6:].strip('0'):
+            return UNDECODABLE                  # finer than a datetime holds
+        value = datetime.datetime(int(y), int(mo), int(d), int(h), int(mi), int(s), int(frac[:6]))
+        return value.replace(tzinfo=_UTC) if engine == 'postgresql' else value
+    # Binary keys, written as base64 (b64). MySQL BIT(n > 1) is reversed (bits),
+    # so it is not among them.
+    if t in _KEY_BINARY_TYPES.get(engine, ()):
+        if not _KEY_BASE64.match(key_text):
+            return UNDECODABLE
+        return base64.b64decode(key_text, validate=True)
+    # One-bit keys, written 'true'/'false' (boolean), as the driver returns
+    # them: MySQL BIT(1) as one byte, SQL Server bit and PostgreSQL boolean as bool.
+    if engine == 'mysql' and t == 'bit' and str(column.get('column_type') or '').lower() in ('bit(1)', 'bit'):
+        return {'true': b'\x01', 'false': b'\x00'}.get(key_text, UNDECODABLE)
+    if (engine == 'sqlserver' and t == 'bit') or (engine == 'postgresql' and t in ('boolean', 'bool')):
+        return {'true': True, 'false': False}.get(key_text, UNDECODABLE)
+    # time, interval, inet, floats, json, Oracle zoned timestamps, ...
+    return UNDECODABLE
+
+
+def decode_key_text(engine, column, text):
+    """The value to bind in `WHERE <column> = %s` for a key's text, or UNDECODABLE.
+
+    `column` is the chunk column's catalogue entry (bulk_loader.read_columns),
+    `text` its part of the key, as the column's formatter wrote it. A candidate
+    value is accepted only if the column's own formatter (text() when it has
+    none) writes it back as exactly `text`, so a wrong reading is never acted
+    on: anything that does not round-trip is UNDECODABLE.
+    """
+    if not isinstance(column, dict) or not isinstance(text, str):
+        return UNDECODABLE
+    t = str(column.get('type') or '').lower()
+    col = dict(column, name=column.get('name', ''), type=t)
+    try:
+        value = _key_candidate(engine, col, t, text)
+    except (ValueError, TypeError, OverflowError, ArithmeticError):
+        return UNDECODABLE
+    if value is UNDECODABLE:
+        return value
+    fn = column_formatters(engine, [col]).get(col['name'])
+    try:
+        again = fn(value) if fn is not None else _plain_text(value)
+    except Exception:                                                    # noqa: BLE001
+        return UNDECODABLE
+    return value if isinstance(again, str) and again == text else UNDECODABLE

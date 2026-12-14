@@ -156,6 +156,15 @@ class Rows(object):
         return self.rows
 
 
+class RunningJob(Rows):
+    """Rows, except that the SQL Server capture-job query sees a running job."""
+    def query_rows(self, sql, params):
+        if 'msdb.dbo.cdc_jobs' in sql:
+            self.sql.append(sql)
+            return [{'name': 'cdc.shop_capture', 'enabled': 1, 'continuous': 1, 'running': 1}]
+        return Rows.query_rows(self, sql, params)
+
+
 class SourceHealthTest(unittest.TestCase):
     """Review findings H6 (PostgreSQL slot) and H11 (SQL Server capture job)."""
     PG = {'PG_SLOT_NAME': 'ecdl_shop'}
@@ -182,11 +191,13 @@ class SourceHealthTest(unittest.TestCase):
         self.assertIsNone(problem)
 
     def test_sqlserver_capture_age(self):
-        self.assertIsNone(verify.source_health(Rows([{'age': 200}]), 'sqlserver', {})[1])
-        rec, problem = verify.source_health(Rows([{'age': 3600}]), 'sqlserver', {})
+        # With a running capture job (0.2.42 reads the job first; see
+        # tests/test_capture_job.py), the age is judged as before.
+        self.assertIsNone(verify.source_health(RunningJob([{'age': 200}]), 'sqlserver', {})[1])
+        rec, problem = verify.source_health(RunningJob([{'age': 3600}]), 'sqlserver', {})
         self.assertEqual(rec['capture_age_seconds'], 3600)
         self.assertIn('capture job is probably stopped', problem)
-        self.assertIn('SQL Server Agent', verify.source_health(Rows([{'age': None}]), 'sqlserver', {})[1])
+        self.assertIn('SQL Server Agent', verify.source_health(RunningJob([{'age': None}]), 'sqlserver', {})[1])
 
     def test_other_engines_and_no_slot_report_nothing(self):
         self.assertEqual(verify.source_health(Rows([]), 'mysql', {}), (None, None))

@@ -722,6 +722,10 @@ def cmd_signal(args):
             from ecdl_link.signals import mysql_signal_grant_sql
             print("-- Debezium writes its snapshot markers into the signalling table:")
             print(mysql_signal_grant_sql(collection, resolution["source"].get("username")))
+        if engine == "oracle":
+            from ecdl_link.signals import oracle_signal_grant_sql
+            print("-- Debezium writes its snapshot markers into the signalling table:")
+            print(oracle_signal_grant_sql(collection, resolution["source"].get("username")))
         if engine == "sqlserver":
             from ecdl_link.signals import sqlserver_prerequisite_sql
             print(sqlserver_prerequisite_sql(collection, resolution["source"].get("username")))

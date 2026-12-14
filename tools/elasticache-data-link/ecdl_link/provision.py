@@ -380,6 +380,82 @@ def progress_key(link_name, table, key_prefix=''):
                             prefix + ':' if prefix else '', bare_table(table))
 
 
+
+_EXPR_TOKEN = re.compile(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[A-Za-z_][A-Za-z0-9_]*|.",
+                         re.S)
+
+
+def _upper_expr(expr, keep):
+    """A computed expression with its column names upper-cased (numbers like 1e3
+    and names in `keep` untouched)."""
+    out = []
+    for tok in _EXPR_TOKEN.findall(expr):
+        if (tok[:1].isalpha() or tok[:1] == '_') and tok not in keep:
+            out.append(tok.upper())
+        else:
+            out.append(tok)
+    return ''.join(out)
+
+
+def _fold_upper_identifiers(tables):
+    """Oracle: the transform spec with every source table and column name upper-cased.
+
+    Unquoted Oracle names are upper case, and so are the field names in a loaded
+    row and in a change event. A block written in lower case, the natural form,
+    made the sink refuse to start or the loader write nothing (review OR-2). Names
+    the link itself defines -- computed fields and rename targets -- are kept as
+    written: they are not source names."""
+    outputs = {}
+    for name, ts in tables.items():
+        if not isinstance(ts, dict):
+            continue
+        own = {c['name'] for c in ts.get('computed') or []
+               if isinstance(c, dict) and isinstance(c.get('name'), str)}
+        rename = ts.get('rename')
+        if isinstance(rename, dict):
+            own |= {v for v in rename.values() if isinstance(v, str)}
+        outputs[name.upper()] = own
+    folded = {}
+    for name, ts in tables.items():
+        key = name.upper()
+        if not isinstance(ts, dict):
+            folded[key] = ts
+            continue
+        own = outputs.get(key, set())
+
+        def up(col, keep=own):
+            return col if not isinstance(col, str) or col in keep else col.upper()
+        ts = dict(ts)
+        if isinstance(ts.get('filter'), dict):
+            ts['filter'] = dict(ts['filter'], field=up(ts['filter'].get('field')))
+        if isinstance(ts.get('computed'), list):
+            ts['computed'] = [dict(c, expr=_upper_expr(c['expr'], own))
+                              if isinstance(c, dict) and isinstance(c.get('expr'), str) else c
+                              for c in ts['computed']]
+        if isinstance(ts.get('columns'), list):
+            ts['columns'] = [up(c) for c in ts['columns']]
+        if isinstance(ts.get('rename'), dict):
+            ts['rename'] = {up(k): v for k, v in ts['rename'].items()}
+        if isinstance(ts.get('denormalize'), list):
+            rules = []
+            for rule in ts['denormalize']:
+                if not isinstance(rule, dict):
+                    rules.append(rule)
+                    continue
+                rule = dict(rule)
+                parent = rule.get('parent_table')
+                if isinstance(parent, str):
+                    rule['parent_table'] = parent.upper()
+                rule['join_field'] = up(rule.get('join_field'))
+                pkeep = outputs.get(rule.get('parent_table') or '', set())
+                if isinstance(rule.get('fields'), list):
+                    rule['fields'] = [up(f, pkeep) for f in rule['fields']]
+                rules.append(rule)
+            ts['denormalize'] = rules
+        folded[key] = ts
+    return folded
+
+
 def _transforms_json(resolved):
     """The transform spec, in the shape the Go sink parses.
 
@@ -395,6 +471,8 @@ def _transforms_json(resolved):
     import json
     from .link import bare_table
     tables = copy.deepcopy(tables)
+    if ((resolved.get('source') or {}).get('engine')) == 'oracle':
+        tables = _fold_upper_identifiers(tables)
     # Fill the documented denormalize default. The schema says parent_key_prefix
     # defaults to '<parent_table>:', but nothing wrote it in, and both engines
     # read the field verbatim -- so an omitted prefix produced the cache key

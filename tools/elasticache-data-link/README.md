@@ -31,7 +31,7 @@ log is work each team ends up doing alone.
 
 More in the [one-pager](docs/one-pager.md).
 
-**Status:** release 0.2.40 (`VERSION`). All four source engines have run end
+**Status:** release 0.2.43 (`VERSION`). All four source engines have run end
 to end, bulk load and live change capture with every row delivered: Aurora
 MySQL 8.0, Aurora PostgreSQL 16, SQL Server 2022 and RDS Oracle 19c (see
 [Benchmark results](docs/benchmark-results.md)). This release was tested
@@ -199,7 +199,14 @@ behind each setting are in [Prerequisites](docs/prerequisites.md).
    writes one row to it every 5 minutes and deletes it again, so an idle
    source always has a recent transaction to read up to.
 
-The deploy preflight checks these and names any that is missing.
+When the control plane can reach the source, the deploy preflight checks these
+and blocks the deploy, naming the statement to run: CDC off on the database or
+on a table, a missing signalling table, SQL Server Agent stopped, the CDC
+capture job stopped, disabled or missing, Express or Web edition, and a table
+or schema typed in a different case from the source. It warns on a capture job
+that runs on a schedule, and when the link user cannot read the job (SELECT on
+`msdb.dbo.cdc_jobs`, `msdb.dbo.sysjobs` and `msdb.dbo.sysjobactivity`). A
+table in another database is refused: one link captures one database.
 
 ---
 
