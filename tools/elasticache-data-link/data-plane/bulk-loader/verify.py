@@ -12,7 +12,13 @@ both ways:
   cache -> source   keys read from a random point of each primary's keyspace
                     (SCAN from a random cursor): finds rows the cache still
                     holds although the source deleted them or the filter now
-                    drops them.
+                    drops them. Each key's text is read back into the source
+                    value (cdc_values.decode_key_text); a key that cannot be
+                    read back or looked up is counted in unchecked_keys.
+
+A chunk column without an integer range (a date, text, uuid) has no random
+key to start a window at; its windows start at the first key and at keys a
+random number of rows after it (adapter.key_at_offset).
 
 What the cache should hold is worked out exactly as a load works it out, with
 the loader's own code: the value encoding (cdc_values), the key (sink_pk) and
@@ -49,6 +55,10 @@ import transforms
 SOURCE_ROWS = int(os.environ.get("VERIFY_SOURCE_ROWS", "150") or 150)
 CACHE_KEYS = int(os.environ.get("VERIFY_CACHE_KEYS", "50") or 50)
 WINDOWS = int(os.environ.get("VERIFY_WINDOWS", "3") or 3)
+# The deepest window start for a chunk column without an integer range. The
+# database walks this many index entries to find it (LIMIT 1 OFFSET n), on
+# every run, so a very large table is sampled in its first rows only.
+MAX_OFFSET = int(os.environ.get("VERIFY_MAX_OFFSET", "1000000") or 1000000)
 RECHECK = [float(s) for s in (os.environ.get("VERIFY_RECHECK_SECONDS") or "5,30").split(",") if s.strip()]
 EXAMPLES = 5
 # Keys hold a row's hash; tombstones (<key>:ecdl-del) and indexes are other
@@ -184,6 +194,10 @@ class TableCheck(object):
         if fold is not None:
             self.pk = fold(self.pk)
         self.columns = bl.read_columns(self.adapter, self.table)
+        # The chunk column's catalogue entry: how its part of a key reads back.
+        # An exact name first: PostgreSQL may have both "Id" and id.
+        self.pk_column = next((c for c in self.columns if c.get("name") == self.pk), None) or next(
+            (c for c in self.columns if str(c.get("name") or "").lower() == self.pk.lower()), None)
         self.encode = bl.make_encoder(self.src_type, self.columns)
         # The row version is the sink's, never a source value (VERSION_FIELD).
         self.skip = unchecked_columns(self.src_type, self.columns) | {bl.VERSION_FIELD}
@@ -199,8 +213,9 @@ class TableCheck(object):
         per = max(1, SOURCE_ROWS // max(1, WINDOWS))
         rows, seen = [], set()
         integral = bl._is_integral(lo) and bl._is_integral(hi)
-        for _ in range(WINDOWS if integral else 1):
-            start = self.rng.randint(int(lo), int(hi)) if integral else lo
+        starts = None if integral else self._offset_starts(lo)
+        for i in range(WINDOWS if integral else len(starts)):
+            start = self.rng.randint(int(lo), int(hi)) if integral else starts[i]
             got = self.adapter.page(self.table, self.pk, start, hi, per)
             if len(got) < per and integral and start > lo:
                 got += self.adapter.page(self.table, self.pk, lo, start - 1, per - len(got))
@@ -210,6 +225,31 @@ class TableCheck(object):
                     seen.add(key)
                     rows.append(row)
         return rows
+
+    def _offset_starts(self, lo):
+        """Window starts for a chunk column with no integer range to pick from
+        (dates, text, uuid): lo, then the keys a random number of rows after it.
+        Only lo when the adapter cannot estimate the rows or find a key by offset."""
+        starts = [lo]
+        estimate = getattr(self.adapter, "estimate_rows", None)
+        at_offset = getattr(self.adapter, "key_at_offset", None)
+        if WINDOWS < 2 or estimate is None or at_offset is None:
+            return starts
+        try:
+            est = estimate(self.table)
+        except Exception:                                                # noqa: BLE001
+            return starts
+        if est is None or est < 2:
+            return starts
+        for _ in range(WINDOWS - 1):
+            offset = self.rng.randint(1, max(1, min(int(est) - 1, MAX_OFFSET)))
+            try:
+                start = at_offset(self.table, self.pk, lo, offset)
+            except Exception:                                            # noqa: BLE001
+                continue
+            if start is not None:
+                starts.append(start)
+        return starts
 
     def source_row(self, key, chunk_value):
         """The source row behind a key now, or None when it is gone."""
@@ -227,10 +267,15 @@ class TableCheck(object):
         text = by_name.get(self.pk)
         if text is None:
             return None
-        try:
-            return int(text)
-        except ValueError:
-            return None
+        column = getattr(self, "pk_column", None)
+        if column is None:
+            # No catalogue: the generic encoder wrote str(value).
+            try:
+                return int(text)
+            except ValueError:
+                return None
+        value = cdc_values.decode_key_text(self.src_type, column, text)
+        return None if value is cdc_values.UNDECODABLE else value
 
     # ── judging ─────────────────────────────────────────────────────────
     def state(self, key, chunk_value, row=None, reread=False):
@@ -241,7 +286,8 @@ class TableCheck(object):
         return judge(want, have, self.skip), want, have
 
     def run(self):
-        result = {"checked": 0, "missing": 0, "different": 0, "extra": 0, "examples": []}
+        result = {"checked": 0, "missing": 0, "different": 0, "extra": 0, "unchecked_keys": 0,
+                  "examples": []}
         suspects = {}
         for row in self.source_sample():
             key = self.key_of(row)
@@ -249,23 +295,51 @@ class TableCheck(object):
             result["checked"] += 1
             if verdict != "ok":
                 suspects[key] = row[self.pk]
+        # Keys only the cache sample found. Their source lookup is built from
+        # the key's text, so one that fails is counted, not fatal to the table.
+        from_cache = set()
         for key in sample_cache_keys(self.vk, self.key_prefix, CACHE_KEYS, self.rng):
             chunk_value = self.chunk_value_of_key(key)
             if chunk_value is None:
+                result["unchecked_keys"] += 1
+                continue
+            try:
+                verdict, _, _ = self.state(key, chunk_value, reread=True)
+            except Exception:                                            # noqa: BLE001
+                result["unchecked_keys"] += 1
                 continue
             result["checked"] += 1
-            verdict, _, _ = self.state(key, chunk_value, reread=True)
-            if verdict != "ok":
+            if verdict != "ok" and key not in suspects:
                 suspects[key] = chunk_value
+                from_cache.add(key)
+
+        def recheck(key, chunk_value):
+            """state(), or None for a cache-sampled key whose lookup now fails."""
+            if key not in from_cache:
+                return self.state(key, chunk_value, reread=True)
+            try:
+                return self.state(key, chunk_value, reread=True)
+            except Exception:                                            # noqa: BLE001
+                result["unchecked_keys"] += 1
+                result["checked"] -= 1
+                return None
+
         # Only what is still wrong after every re-check is reported.
         for delay in RECHECK:
             if not suspects:
                 break
             self.sleep(delay)
-            suspects = {k: v for k, v in suspects.items()
-                        if self.state(k, v, reread=True)[0] != "ok"}
+            still = {}
+            for k, v in suspects.items():
+                got = recheck(k, v)
+                if got is not None and got[0] != "ok":
+                    still[k] = v
+            suspects = still
         for key, chunk_value in sorted(suspects.items()):
-            verdict, want, have = self.state(key, chunk_value, reread=True)
+            got = recheck(key, chunk_value)
+            if got is None:
+                continue
+            verdict, want, have = got
             if verdict == "ok":
                 continue
             result[verdict] += 1
@@ -292,6 +366,54 @@ PG_SLOT_SQL_OLD = ("SELECT active, pg_wal_lsn_diff(pg_current_wal_lsn(), confirm
 MSSQL_CAPTURE_SQL = ("SELECT DATEDIFF(SECOND, sys.fn_cdc_map_lsn_to_time(sys.fn_cdc_get_max_lsn()), "
                      "GETDATE()) AS age")
 MSSQL_STALE_SECONDS = int(os.environ.get("VERIFY_CAPTURE_STALE_SECONDS", "900") or 900)
+# The database's capture job (cdc.<database>_capture) and whether it runs now.
+# A stopped or disabled job leaves sys.dm_cdc_errors empty and Debezium happy,
+# so this is the direct check; the capture age above is the indirect one.
+# sysjobactivity keeps a row per job per Agent session and old sessions keep
+# stop_execution_date NULL forever, hence the current session only. The same
+# query as ecdl_link/tables.py MS_CAPTURE_JOB_SQL, duplicated because this image
+# cannot import ecdl_link; a test keeps them equal.
+MSSQL_CAPTURE_JOB_SQL = """
+SELECT j.name, j.enabled, c.continuous,
+       CASE WHEN a.start_execution_date IS NOT NULL AND a.stop_execution_date IS NULL
+            THEN 1 ELSE 0 END AS running
+FROM msdb.dbo.cdc_jobs c
+JOIN msdb.dbo.sysjobs j ON j.job_id = c.job_id
+LEFT JOIN msdb.dbo.sysjobactivity a ON a.job_id = c.job_id
+ AND a.session_id = (SELECT MAX(session_id) FROM msdb.dbo.syssessions)
+WHERE c.database_id = DB_ID() AND c.job_type = N'capture'
+"""
+
+
+def _mssql_capture_job(adapter):
+    """(record fields, problem or None) for the capture job. Never raises:
+    reading msdb needs SELECT on three views the link user may not have."""
+    try:
+        rows = adapter.query_rows(MSSQL_CAPTURE_JOB_SQL, ())
+    except Exception:                                                    # noqa: BLE001
+        return {"capture_job_unreadable": 1}, None
+    if not rows:
+        return {"capture_job_running": 0}, (
+            "there is no change data capture job for this database, so nothing is copied "
+            "into the change tables. Create it: EXEC sys.sp_cdc_add_job @job_type = N'capture'")
+    row = rows[0]
+    name = row.get("name")
+    if not row.get("enabled"):
+        return {"capture_job_running": 0}, (
+            "the CDC capture job {} is disabled: nothing new reaches the change tables and "
+            "Debezium reports no error. Enable and start it: EXEC msdb.dbo.sp_update_job "
+            "@job_name = N'{}', @enabled = 1; EXEC sys.sp_cdc_start_job @job_type = N'capture'. "
+            "See docs/operations.md, SQL Server capture job stopped.".format(name, name))
+    if row.get("continuous") and not row.get("running"):
+        return {"capture_job_running": 0}, (
+            "the CDC capture job {} is not running: nothing new reaches the change tables and "
+            "Debezium reports no error. Start it: EXEC sys.sp_cdc_start_job @job_type = N'capture'. "
+            "See docs/operations.md, SQL Server capture job stopped.".format(name))
+    fields = {"capture_job_running": 1}
+    if not row.get("continuous"):
+        # A scheduled job is idle between runs; that is not a stop.
+        fields["capture_job_continuous"] = 0
+    return fields, None
 
 
 def _num(v):
@@ -331,9 +453,18 @@ def source_health(adapter, src_type, env):
                             "Debezium catches up.".format(slot, record["slot_lag_bytes"]))
         return record, None
     if src_type == "sqlserver":
-        rows = adapter.query_rows(MSSQL_CAPTURE_SQL, ())
+        record, job_problem = _mssql_capture_job(adapter)
+        try:
+            rows = adapter.query_rows(MSSQL_CAPTURE_SQL, ())
+        except Exception:                                                # noqa: BLE001
+            if job_problem is None:
+                raise                   # main reports "could not be read", as before
+            return record, job_problem  # the job's state still reaches the metric
         age = _num(rows[0].get("age")) if rows else None
-        record = {"capture_age_seconds": age}
+        record["capture_age_seconds"] = age
+        # The job's own state names the cause; the age only suggests one.
+        if job_problem is not None:
+            return record, job_problem
         if age is None:
             return record, ("the CDC capture job has recorded no change at all "
                             "(sys.fn_cdc_get_max_lsn() is NULL): is SQL Server Agent running?")
@@ -381,7 +512,8 @@ def main(env=None, adapters=None, target=None, sleep=time.sleep, rng=random):
     }
     print("ECDL verify: sampling {} table(s) of link {} (up to {} source rows and {} cache keys "
           "each); read only".format(len(table_plan(env)), link or "?", SOURCE_ROWS, CACHE_KEYS), flush=True)
-    totals = {"checked": 0, "missing": 0, "different": 0, "extra": 0, "skipped": 0, "unchecked": 0}
+    totals = {"checked": 0, "missing": 0, "different": 0, "extra": 0, "skipped": 0, "unchecked": 0,
+              "unchecked_keys": 0}
     adapter = vk = None
     owned = target is None
     try:
@@ -396,7 +528,7 @@ def main(env=None, adapters=None, target=None, sleep=time.sleep, rng=random):
         print("ERROR verify: could not connect ({}: {}); nothing was checked".format(
             type(exc).__name__, exc), flush=True)
         emit({"ecdl_verify": "run", "link": link, "unchecked": len(table_plan(env)), **{
-            k: 0 for k in ("checked", "missing", "different", "extra", "skipped")}})
+            k: 0 for k in ("checked", "missing", "different", "extra", "skipped", "unchecked_keys")}})
         return 0
     try:
         try:
@@ -411,7 +543,7 @@ def main(env=None, adapters=None, target=None, sleep=time.sleep, rng=random):
                 print("ERROR verify: " + problem, flush=True)
         for bare, source, pk, prefix in table_plan(env):
             record = {"ecdl_verify": "table", "link": link, "table": bare,
-                      "checked": 0, "missing": 0, "different": 0, "extra": 0}
+                      "checked": 0, "missing": 0, "different": 0, "extra": 0, "unchecked_keys": 0}
             base = (env.get("PROGRESS_KEY_BASE") or "").strip()
             try:
                 if load_unfinished(vk, bl.progress_key_for(base, prefix) if base else ""):
@@ -431,8 +563,8 @@ def main(env=None, adapters=None, target=None, sleep=time.sleep, rng=random):
                 continue
             examples = found.pop("examples")
             record.update(found)
-            for k in ("checked", "missing", "different", "extra"):
-                totals[k] += found[k]
+            for k in ("checked", "missing", "different", "extra", "unchecked_keys"):
+                totals[k] += found.get(k, 0)
             emit(record)
             bad = found["missing"] + found["different"] + found["extra"]
             if bad:

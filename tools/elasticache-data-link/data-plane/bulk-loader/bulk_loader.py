@@ -178,7 +178,7 @@ class SourceAdapter:
         """Every row whose chunk column is `value`."""
         return self.query_rows(self._sql(self.VALUE_SQL, table, pk), (value,))
 
-    def paged_rows(self, table, pk, lo, hi, batch, unique):
+    def paged_rows(self, table, pk, lo, hi, batch, unique, integer=True):
         """Rows lo..hi in key order, read one bounded page at a time.
 
         A unique chunk column continues after the last key of a full page. A
@@ -187,9 +187,13 @@ class SourceAdapter:
         a value that fills a whole page by itself is read on its own.
         """
         batch = max(1, int(batch))
+        # Integer mode only for an integer column with whole bounds: otherwise a
+        # page that ends at 2 must continue after 2, not at 3 (review OR-6).
+        integer = integer and _is_integral(lo) and _is_integral(hi)
+        step = _next_start if integer else After
         # Integer ranges stop at hi here; ordered keys (M6) are bounded by the
         # query alone, because Python's order is not the database's collation.
-        while not (_is_integral(lo) and _is_integral(hi)) or lo <= hi:
+        while not (integer and _is_integral(lo) and _is_integral(hi)) or lo <= hi:
             rows = self.page(table, pk, lo, hi, batch)
             if len(rows) < batch:
                 for row in rows:
@@ -199,11 +203,11 @@ class SourceAdapter:
             if unique:
                 for row in rows:
                     yield row
-                lo = _next_start(last)
+                lo = step(last)
             elif rows[0][pk] == last:
                 for row in self.value_rows(table, pk, last):
                     yield row
-                lo = _next_start(last)
+                lo = step(last)
             else:
                 for row in rows:
                     if row[pk] != last:
@@ -343,6 +347,7 @@ class MySQLAdapter(SourceAdapter):
         self.cfg = cfg
         self.conn = None
 
+        self._float_cache = {}
     def connect(self):
         import pymysql
         ca = source_tls(self.cfg)
@@ -401,8 +406,37 @@ class MySQLAdapter(SourceAdapter):
                 "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s",
                 self._schema_and_name(table))
             # IS_NULLABLE decides how a zero date is written (cdc_values).
-            return [{"name": r[0], "type": r[1], "precision": r[2], "scale": r[3],
-                     "column_type": r[4], "nullable": r[5]} for r in c.fetchall()]
+            out = [{"name": r[0], "type": r[1], "precision": r[2], "scale": r[3],
+                    "column_type": r[4], "nullable": r[5]} for r in c.fetchall()]
+        self._float_cache[table] = ([col["name"] for col in out],
+                                    {col["name"] for col in out
+                                     if str(col["type"]).lower() == "float"})
+        return out
+
+    # Review MY-1/MY-3: over the text protocol MySQL prints a FLOAT with at most 6
+    # significant digits (FLOAT(M,D) with D), while CDC reads the 4-byte value from
+    # the binlog. `col + 0e0` widens the stored float to a double exactly, so the
+    # loader formats the same number CDC does.
+    def _sql(self, template, table, pk):
+        sql = sqlident.render(self.QUOTE_STYLE, template, t=table, pk=pk)
+        if "SELECT * " not in sql:
+            return sql
+        if table not in self._float_cache:
+            if self.conn is None:
+                return sql                # SQL built without a connection (tests)
+            try:
+                self.column_types(table)
+            except Exception:                                        # noqa: BLE001
+                return sql                # the load itself reads them first, fatally
+        names, floats = self._float_cache.get(table, ([], set()))
+        if not floats:
+            return sql
+        try:
+            cols = ", ".join(("({q} + 0e0) AS {q}".format(q=sqlident.quote(n, "mysql"))
+                              if n in floats else sqlident.quote(n, "mysql")) for n in names)
+        except sqlident.UnsafeIdentifier:
+            return sql
+        return sql.replace("SELECT * ", "SELECT " + cols + " ", 1)
 
     def estimate_rows(self, table):
         with self.conn.cursor() as c:
@@ -478,6 +512,10 @@ class PostgreSQLAdapter(SourceAdapter):
         # carries the server's own text.
         psycopg2.extras.register_default_json(self.conn, loads=lambda s: s)
         psycopg2.extras.register_default_jsonb(self.conn, loads=lambda s: s)
+        # uuid[] has no default caster: it came back as '{...}' text (PG-4).
+        register_uuid = getattr(psycopg2.extras, 'register_uuid', None)
+        if register_uuid is not None:
+            register_uuid(conn_or_curs=self.conn)
         # money, interval and the range types as the server's text too. CDC
         # parses the text of the first two (cdc_values.pg_money, pg_interval)
         # and sends ranges as their text; psycopg2 would make an interval a
@@ -508,7 +546,9 @@ class PostgreSQLAdapter(SourceAdapter):
             c.execute(
                 "SELECT ic.column_name, ic.data_type, ic.datetime_precision, "
                 "ic.numeric_scale, ic.udt_name, ic.character_maximum_length, "
-                "ic.is_nullable, a.atttypmod "
+                "ic.is_nullable, a.atttypmod, ic.is_generated, "
+                "(SELECT e.typtype = 'e' FROM pg_type t JOIN pg_type e ON e.oid = t.typelem "
+                " WHERE t.typname = ic.udt_name LIMIT 1) "
                 "FROM information_schema.columns ic "
                 "LEFT JOIN pg_attribute a ON a.attrelid = to_regclass(%s) "
                 " AND a.attname = ic.column_name "
@@ -517,7 +557,12 @@ class PostgreSQLAdapter(SourceAdapter):
                 " JOIN pg_namespace n ON n.oid = c.relnamespace "
                 " WHERE c.oid = to_regclass(%s))", (regclass, regclass))
             return [{"name": r[0], "type": r[1], "precision": r[2], "scale": r[3],
-                     "udt": r[4], "length": r[5], "nullable": r[6], "typmod": r[7]}
+                     "udt": r[4], "length": r[5], "nullable": r[6], "typmod": r[7],
+                     # pgoutput leaves generated columns out of every change
+                     # event, so the load leaves them out too (review PG-1).
+                     "generated": len(r) > 8 and str(r[8] or "").upper() == "ALWAYS",
+                     # An enum array has no psycopg2 caster (PG-4).
+                     "enum_array": len(r) > 9 and bool(r[9])}
                     for r in c.fetchall()]
 
     def primary_key(self, table):
@@ -606,12 +651,20 @@ class SQLServerAdapter(SourceAdapter):
         self.cfg = cfg
         self.conn = None
 
+        self._text_cache = {}
     def connect(self):
         import pymssql
         self.conn = pymssql.connect(
             server=self.cfg["host"], port=int(self.cfg.get("port", 1433)),
             user=self.cfg["user"], password=self.cfg["password"],
             database=self.cfg["database"], as_dict=True, autocommit=True,
+            # No use_datetime2: it binds a datetime as text with six fraction
+            # digits, which SQL Server cannot convert to datetime or
+            # smalldatetime ("Conversion failed"), so a table keyed by either
+            # could not be loaded or verified. pymssql's default, milliseconds,
+            # is exact for every column bound as a datetime: datetime,
+            # smalldatetime and datetime2/time up to 3 digits. Columns with more
+            # digits are read and bound as text instead (sqlserver_text_column, MS-1).
         )
 
     QUOTE_STYLE = 'sqlserver'
@@ -645,12 +698,63 @@ class SQLServerAdapter(SourceAdapter):
     def column_types(self, table):
         with self.conn.cursor(as_dict=True) as c:
             c.execute(
-                "SELECT c.name AS name, t.name AS type, c.scale AS scale "
+                # An alias type (CREATE TYPE x FROM datetime2) is converted by
+                # Debezium as its base type, so the loader formats it as one (MS-8).
+                # CLR types (geometry, hierarchyid) share one system type id.
+                "SELECT c.name AS name, CASE WHEN t.is_user_defined = 1 AND "
+                "t.is_assembly_type = 0 THEN TYPE_NAME(c.system_type_id) ELSE t.name END "
+                "AS type, c.scale AS scale "
                 "FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id "
                 "WHERE c.object_id = OBJECT_ID(%s)", (table,))
-            return [{"name": r["name"], "type": r["type"], "scale": r["scale"],
-                     "precision": r["scale"] if str(r["type"]).lower() in self._FRACTIONAL
-                     else None} for r in c.fetchall()]
+            out = [{"name": r["name"], "type": r["type"], "scale": r["scale"],
+                    "precision": r["scale"] if str(r["type"]).lower() in self._FRACTIONAL
+                    else None} for r in c.fetchall()]
+        for col in out:
+            col["as_text"] = cdc_values.sqlserver_text_column(col)
+        self._text_cache[table] = ([col["name"] for col in out],
+                                   {col["name"] for col in out if col["as_text"]})
+        return out
+
+    # Review MS-1/MS-2: pymssql returns datetime2/time/datetimeoffset with at most
+    # microseconds, and binds a datetime with milliseconds. The default precision
+    # is 7 digits, so a loaded key differed from the key CDC writes, and a chunk's
+    # upper bound left out its newest rows (or a shared value never ended a page).
+    # Those columns are selected as text, which keeps every digit; bounds and keys
+    # are that text too, and SQL Server converts a bound back exactly.
+    _TEXT = "CAST({c} AS varchar(40))"
+
+    def _text_columns(self, table):
+        if table not in self._text_cache:
+            if self.conn is None:
+                return [], set()          # SQL built without a connection (tests)
+            try:
+                self.column_types(table)
+            except Exception:                                        # noqa: BLE001
+                return [], set()          # the load itself reads them first, fatally
+        return self._text_cache.get(table, ([], set()))
+
+    def _sql(self, template, table, pk):
+        sql = sqlident.render(self.QUOTE_STYLE, template, t=table, pk=pk)
+        names, text = self._text_columns(table)
+        if not text:
+            return sql
+        try:
+            cols = ", ".join((self._TEXT.format(c=sqlident.quote(n, "sqlserver")) + " AS "
+                              + sqlident.quote(n, "sqlserver")) if n in text
+                             else sqlident.quote(n, "sqlserver") for n in names)
+        except sqlident.UnsafeIdentifier:
+            return sql      # a column name sqlident refuses: read as before
+        sql = sql.replace("SELECT TOP (%s) * ", "SELECT TOP (%s) " + cols + " ", 1)
+        sql = sql.replace("SELECT * ", "SELECT " + cols + " ", 1)
+        if pk in text:
+            q = sqlident.quote(pk, "sqlserver")
+            cast = self._TEXT.format(c=q)
+            sql = sql.replace("MIN({q}) AS lo, MAX({q}) AS hi".format(q=q),
+                              "{} AS lo, {} AS hi".format(self._TEXT.format(c="MIN(" + q + ")"),
+                                                          self._TEXT.format(c="MAX(" + q + ")")), 1)
+            sql = sql.replace("SELECT TOP (1) {} AS k".format(q), "SELECT TOP (1) {} AS k".format(cast), 1)
+            sql = sql.replace("SELECT {} AS k".format(q), "SELECT {} AS k".format(cast), 1)
+        return sql
 
     FIRST_SQL = 'SELECT TOP (1) {pk} AS k FROM {t} ORDER BY {pk}'
     LAST_SQL = 'SELECT TOP (1) {pk} AS k FROM {t} ORDER BY {pk} DESC'
@@ -730,6 +834,7 @@ class OracleAdapter(SourceAdapter):
         self.cfg = cfg
         self.conn = None
 
+        self._text_cache = {}
     def connect(self):
         import oracledb
         # service_name form: host:port/SERVICE
@@ -742,6 +847,10 @@ class OracleAdapter(SourceAdapter):
         self.conn = oracledb.connect(user=self.cfg["user"],
                                      password=self.cfg["password"], dsn=dsn)
 
+        # TIMESTAMP WITH LOCAL TIME ZONE is returned in the session time zone and
+        # written as UTC, as Debezium writes it: the session must be UTC (OR-3).
+        with self.conn.cursor() as c:
+            c.execute("ALTER SESSION SET TIME_ZONE = '+00:00'")
     def fold_identifier(self, name):
         # Unquoted Oracle identifiers are upper case (sqlident admits only
         # unquoted, plain names).
@@ -767,8 +876,38 @@ class OracleAdapter(SourceAdapter):
                     prec = scale
                     dtype = "timestamp" + dtype[dtype.index(")") + 1:] if ")" in dtype else dtype
                 out.append({"name": name, "type": dtype, "precision": prec, "scale": scale})
-            return out
+        for col in out:
+            col["as_text"] = cdc_values.oracle_text_column(col)
+        self._text_cache[table] = ([col["name"] for col in out],
+                                   {col["name"] for col in out if col["as_text"]})
+        return out
 
+    # TIMESTAMP WITH TIME ZONE as text with its offset: python-oracledb returns it
+    # without the zone (review OR-3).
+    _TSTZ_TEXT = "TO_CHAR({c}, 'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM')"
+
+    def _sql(self, template, table, pk):
+        sql = sqlident.render(self.QUOTE_STYLE, template, t=table, pk=pk)
+        if "SELECT * " not in sql:
+            return sql
+        if table not in self._text_cache:
+            if self.conn is None:
+                return sql
+            try:
+                self.column_types(table)
+            except Exception:                                        # noqa: BLE001
+                return sql
+        names, text = self._text_cache.get(table, ([], set()))
+        # Unquoted names only: a mixed-case (quoted) column would not resolve.
+        if not text or any(n != n.upper() for n in names):
+            return sql
+        try:
+            cols = ", ".join((self._TSTZ_TEXT.format(c=sqlident.quote(n, self.QUOTE_STYLE)) + " AS "
+                              + sqlident.quote(n, self.QUOTE_STYLE)) if n in text
+                             else sqlident.quote(n, self.QUOTE_STYLE) for n in names)
+        except sqlident.UnsafeIdentifier:
+            return sql
+        return sql.replace("SELECT * ", "SELECT " + cols + " ", 1)
     # Validated but NOT quoted: an unquoted name is folded to upper case and
     # matches Oracle's catalog, so `orders3w` finds ORDERS3W. Quoting would force
     # an exact-case match and break every caller that passes a lower-case name.
@@ -1306,7 +1445,8 @@ def load_chunk(args):
     attempt = 0      # failures in a row without progress (LOAD_RETRIES)
     failures = 0     # every failure of this chunk (LOAD_RETRIES_TOTAL)
     while True:
-        start = lo if state["confirmed"] is None else _after(state["confirmed"], lo, unique)
+        start = lo if state["confirmed"] is None else _after(state["confirmed"], lo, unique,
+                                                              _integer_key(args))
         if not unique and state["confirmed"] is not None:
             # Rows at the confirmed value are read and written again, so they
             # are taken off the count rather than counted twice.
@@ -1387,7 +1527,7 @@ def _rewind_after_failure(args, state, lo):
               flush=True)
 
 
-def _after(pk_value, default, unique=True):
+def _after(pk_value, default, unique=True, integer=True):
     """Where a read restarts after a confirmed chunk value, for an integer range;
     otherwise the chunk start (still correct, just re-reads more).
 
@@ -1396,7 +1536,7 @@ def _after(pk_value, default, unique=True):
     were confirmed, so the read restarts AT that value and writes those rows
     again; the writes are idempotent. Restarting after it would skip them.
     """
-    if not _is_integral(default):
+    if not integer or not _is_integral(default):
         # A chunk of ordered keys (M6; its start is a key or After(key)):
         # continue after the confirmed key, or at it when it can repeat.
         return After(pk_value) if unique else pk_value
@@ -1404,6 +1544,32 @@ def _after(pk_value, default, unique=True):
         return int(pk_value) + (1 if unique else 0)
     except (TypeError, ValueError):
         return default
+# Column types whose values are whole numbers. A key of any other type may hold a
+# fraction even when its first and last key are whole: an Oracle NUMBER with no
+# scale, a DECIMAL(10,2), a float. Integer ranges [a..b], [b+1..c] would skip a key
+# such as 2.5, so such a key is split at real keys instead (review OR-6).
+_INTEGER_TYPES = {'tinyint', 'smallint', 'mediumint', 'int', 'integer', 'bigint', 'int2',
+                  'int4', 'int8', 'serial', 'bigserial', 'smallserial', 'year'}
+
+
+def key_is_integer(columns, pk):
+    """Is the chunk column an integer type? True when its type is unknown."""
+    col = next((c for c in columns or [] if c.get("name") == pk), None)
+    if col is None:
+        return True
+    t = str(col.get("type") or "").lower().split("(")[0].strip()
+    if t in _INTEGER_TYPES:
+        return True
+    if t in ("number", "decimal", "numeric"):
+        scale = col.get("scale")
+        return scale is not None and int(scale) == 0
+    return t not in ("float", "double", "double precision", "real", "binary_float",
+                     "binary_double", "money", "smallmoney")
+
+
+def _integer_key(args):
+    """The 16th task element: the chunk column is an integer type (default True)."""
+    return bool(args[15]) if len(args) > 15 else True
 
 
 def _is_integral(value):
@@ -1472,7 +1638,8 @@ def _load_range_once(args, lo_override, state):
     # Streamed, not buffered: memory stays flat regardless of how many rows this
     # chunk covers. Falls back to fetch() for any adapter that lacks it.
     if LOAD_PAGED and hasattr(adapter, 'paged_rows'):
-        rows = adapter.paged_rows(table, pk, lo, hi, FETCH_BATCH, unique)
+        rows = adapter.paged_rows(table, pk, lo, hi, FETCH_BATCH, unique,
+                                  integer=_integer_key(args))
     elif hasattr(adapter, 'fetch_iter'):
         # Pass FETCH_BATCH explicitly. Relying on each adapter's default meant all
         # three ran at 2000, which silently cost PostgreSQL ~2,500 round trips
@@ -1518,8 +1685,7 @@ def _load_range_once(args, lo_override, state):
     # column that is not the whole primary key repeats values, so equal
     # neighbours are allowed for it.
     seen = {"pk": None}
-    integer_ranges = _is_integral(hi)
-
+    integer_ranges = _is_integral(hi) and _integer_key(args)
     def check_order(pk_value):
         if not integer_ranges:
             # Ordered keys (M6): the database orders them by its own collation,
@@ -2067,7 +2233,8 @@ def verify_and_repair(target_cfg, tasks, results, version):
                 resume_after, lost = bad[widx]
                 task = list(by_widx[widx])
                 start = task[6] if resume_after is None else max(
-                    task[6], _after(resume_after, task[6], _chunk_is_unique(task)))
+                    task[6], _after(resume_after, task[6], _chunk_is_unique(task),
+                                    _integer_key(task)))
                 print(f"  check: chunk {widx} is missing {len(lost)} write(s), e.g. "
                       f"{'; '.join(lost[:3])}. Loading it again from pk {start} "
                       f"(repair {rounds}/{VERIFY_REPAIRS})", flush=True)
@@ -2261,10 +2428,10 @@ def _identity_differences(previous, identity):
 SPARSE_FACTOR = 2
 
 
-def split_ranges(probe, table, pk, lo, hi, n, rows):
+def split_ranges(probe, table, pk, lo, hi, n, rows, integer=True):
     """n integer ranges over [lo, hi]: equal width, or by quantile when sparse.
     Ordered (non-integer) keys are split at keys (ordered_ranges)."""
-    if not (_is_integral(lo) and _is_integral(hi)):
+    if not (integer and _is_integral(lo) and _is_integral(hi)):
         return ordered_ranges(probe, table, pk, lo, hi, n, rows)
     lo, hi = int(lo), int(hi)
     equal = chunk_ranges(lo, hi, n)
@@ -2703,6 +2870,10 @@ def main():
                          f"check the table name and the loader user's grants.")
     print(f"  values written in CDC format: {len(columns)} columns; converted: "
           f"{describe_conversions(src_type, columns)}")
+    generated = sorted(str(c["name"]) for c in columns if c.get("generated"))
+    if generated:
+        print(f"  note: generated column(s) not stored, because change capture never "
+              f"sends them: {', '.join(generated)}. Use a computed field instead.")
     unverified = cdc_values.unverified_columns(src_type, columns)
     if unverified:
         print(f"  note: written as the driver prints them, which may differ from "
@@ -2729,7 +2900,8 @@ def main():
     check_chunk_bounds(table, pk, key_columns, lo, hi)
     # Optional watermark bounds: load only rows within [min-pk, max-pk]. Useful
     # for incremental loads (e.g. everything inserted after the last max PK).
-    ordered = not (_is_integral(lo) and _is_integral(hi))
+    integer_key = key_is_integer(columns, pk)
+    ordered = not (integer_key and _is_integral(lo) and _is_integral(hi))
     if ordered and (args.min_pk is not None or args.max_pk is not None):
         raise SystemExit(f"FATAL: --min-pk/--max-pk need an integer key; {pk} of {table} "
                          f"is not one")
@@ -2764,7 +2936,8 @@ def main():
         ranges = extend_chunks(stored, lo, hi)
         plan = resume_plan(previous, len(ranges))
     else:
-        ranges = split_ranges(probe, table, pk, lo, hi, workers, row_count)
+        ranges = split_ranges(probe, table, pk, lo, hi, workers, row_count,
+                              integer=integer_key)
         plan = {}
     print(f"PK range [{lo}..{hi}] split into {len(ranges)} chunks")
     if (previous and not stored and not previous.get("completed_at_ms")
@@ -2812,14 +2985,14 @@ def main():
         if resume_at == "done":
             continue
         chunk_lo = r[0] if resume_at is None else max(
-            r[0], _after(resume_at, r[0], key_columns == [pk]))
+            r[0], _after(resume_at, r[0], key_columns == [pk], integer_key))
         # Only integer ranges compare in Python; ordered keys follow the
         # database's collation (M6), and the read itself bounds them.
-        if _is_integral(chunk_lo) and _is_integral(r[1]) and chunk_lo > r[1]:
+        if integer_key and _is_integral(chunk_lo) and _is_integral(r[1]) and chunk_lo > r[1]:
             continue
         tasks.append((src_type, cfg["source"], cfg["target"], table, pk, key_prefix,
                       chunk_lo, r[1], spec, table_name, i, args.progress_key,
-                      args.replace, columns, tuple(key_columns)))
+                      args.replace, columns, tuple(key_columns), integer_key))
     # Seed the run header so a watcher can tell a fresh run from a stale one and
     # work out a percentage rather than just a rising count.
     if args.progress_key and plan:

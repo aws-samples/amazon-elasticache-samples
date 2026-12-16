@@ -1,4 +1,79 @@
 # Release notes
+## 0.2.43
+0.2.42 was built for testing only and not published; its changes are here.
+### Check before you upgrade
+- **Update the control plane before any link**, so its preflight checks the
+  SQL Server capture job. Then update each SQL Server link so its verify task
+  checks the job too.
+### Fixed
+- SQL Server: a stopped or disabled CDC capture job (`cdc.<database>_capture`)
+  went unnoticed. Debezium kept polling and writing heartbeats, so a deploy
+  reported capture verified while no change reached the cache, and
+  `sys.dm_cdc_errors` stayed empty. ECDL now checks the job itself:
+  - The deploy preflight blocks a capture job that is stopped, disabled or
+    missing, naming the statement that fixes it, and warns on one that runs on
+    a schedule instead of continuously. It warns when the link user cannot
+    read the job; that needs SELECT on `msdb.dbo.cdc_jobs`,
+    `msdb.dbo.sysjobs` and `msdb.dbo.sysjobactivity`.
+  - The verify task checks the job on every run (`VerifyIntervalMinutes`,
+    default 15). A stopped, disabled or missing job is logged as
+    `ERROR verify: ...` with the statement that fixes it, and published as
+    `ECDL/Verify` `SourceCaptureJobRunning` 0, for your own alerting. See
+    `docs/operations.md`, SQL Server capture job stopped. Changes made while
+    the job was stopped are still in the transaction log and reach the cache
+    once it runs again.
+- The verify task failed on a table keyed by a SQL Server `datetime2`
+  ("could not be checked"), and on MySQL a `DATE` or `DATETIME` key could be
+  reported as "should be gone" although the row exists. It now reads every
+  key type back as the database stores it, and samples tables with
+  non-integer keys at several points. A key it cannot read back (float,
+  interval, time, Oracle zoned timestamp) is counted in `unchecked_keys`.
+- SQL Server: a table keyed by `datetime` or `smalldatetime` could not be
+  loaded or verified ("Conversion failed when converting date and/or time from
+  character string"). 0.2.41 bound datetime parameters with six fraction
+  digits, which SQL Server cannot convert to either type.
+## 0.2.41
+### Check before you upgrade
+- **Update the control plane before any link.** Its deploy role gets two
+  read-only permissions, and its preflight checks SQL Server and Oracle.
+- **The deploy preflight blocks more**:
+  - SQL Server: CDC off on the database or a table, a missing signalling
+    table, SQL Server Agent stopped, Express or Web edition, a table or
+    schema typed in another case.
+  - Oracle: not ARCHIVELOG, no minimal supplemental logging, a CDB, a table
+    without (ALL) COLUMNS logging or without a primary key, a missing
+    signalling table.
+  - PostgreSQL: a transform that reads a generated column; a filtered table
+    with TOAST-able columns unless it is REPLICA IDENTITY FULL; a streaming
+    table without a primary key.
+  - MySQL and PostgreSQL: a table typed in another case than the database
+    stores it.
+### Fixed
+- Changing `advanced.sink` `min_count` or `max_count` on a running link
+  failed the update and its rollback: the deploy role could not read the
+  scalable target's scheduled actions and tags.
+- Oracle links work with lower-case names in the link file: table names,
+  filters, columns, renames and denormalize fields are matched in upper case.
+- Values the loader writes now match the text CDC writes for the same row:
+  - MySQL FLOAT, BOOLEAN, REAL, numbers inside JSON, and spatial columns.
+  - SQL Server datetime2, time and datetimeoffset with more than 3 fraction
+    digits (keys of these types no longer duplicate rows), and alias types.
+  - PostgreSQL float, numeric, uuid, bytea and enum arrays, and numeric
+    NaN/Infinity.
+  - Oracle TIMESTAMP WITH (LOCAL) TIME ZONE and INTERVAL.
+- PostgreSQL generated columns are left out of the cache: CDC never sends
+  them, so the first update removed the loaded value.
+- A table keyed by a non-integer number (Oracle NUMBER without scale,
+  DECIMAL, float) loads every row; a key such as 2.5 was skipped.
+- Oracle keeps every archive log the database retains by default
+  (`log.mining.archive.log.hours=0`), so a pause over 24 hours can resume.
+- `ecdl signal ddl` prints the INSERT grant for an Oracle signalling table in
+  another schema.
+### Docs
+- `docs/benchmark-mysql-vs-ecdl.md`: MySQL vs MySQL + ECDL + ElastiCache on an
+  object workload, with cost at the same read capacity.
+- SQL Server schema changes (capture instances) and that a CDC table cannot be
+  truncated.
 ## 0.2.40
 ### Fixed
 - The SQL Server keep-alive and the PostgreSQL slot check pass host, port,

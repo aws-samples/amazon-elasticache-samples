@@ -268,9 +268,16 @@ that source uses a colliding id, MySQL disconnects one of them.
 - Large values (TOAST). With `DEFAULT`, an UPDATE that leaves a large text,
   jsonb or bytea value unchanged does not carry it, and Debezium sends
   `__debezium_unavailable_value` instead. The sink skips that field, so the
-  cached value stays. A filter, computed field or denormalize rule that reads
-  such a column sees no value for that change, so the preflight warns on tables
-  with these columns and prints the `REPLICA IDENTITY FULL` statement.
+  cached value stays. A computed field or denormalize rule that reads such a
+  column sees no value for that change, and an UPDATE that changes the primary
+  key caches the row under its new key without it, so the preflight warns on
+  tables with these columns and prints the `REPLICA IDENTITY FULL` statement.
+  A table with a **filter** is blocked until it is `FULL`: an UPDATE that moves
+  a row into the filter would cache it without its large columns.
+- Generated columns (`GENERATED ALWAYS AS ... STORED`). pgoutput never sends
+  them in a change event (PostgreSQL 13-16), so they are not cached; the loader
+  leaves them out too. The preflight names them, and blocks a transform that
+  reads one. Use a computed field for the value instead.
 - A publication per link, `ecdl_<link>_pub`, holding every captured table **and
   the link's signalling table**. PostgreSQL sends Debezium only the tables in
   it: a table missing from it is never captured, and a signal written to a
@@ -316,6 +323,17 @@ that source uses a colliding id, MySQL disconnects one of them.
 ### SQL Server — from configuration and benchmark 08
 
 - **SQL Server Agent must be running.** CDC captures nothing without it, silently.
+- **The capture job `cdc.<database>_capture` must be running, continuously.**
+  Agent can run while this job is stopped or disabled; Debezium then keeps
+  polling and writing heartbeats, the deploy reports capture verified, and
+  nothing reaches the cache. The preflight blocks a stopped, disabled or
+  missing job and warns on a scheduled (not continuous) one. After deploy the
+  verify task checks it every `VerifyIntervalMinutes`, logs an `ERROR verify:`
+  line and publishes `SourceCaptureJobRunning` (see
+  [operations](operations.md), SQL Server capture job stopped). Reading the job
+  needs SELECT on `msdb.dbo.cdc_jobs`, `msdb.dbo.sysjobs` and
+  `msdb.dbo.sysjobactivity` for the link user; without it the preflight warns
+  that it could not check, and the verify task publishes no value.
 - `sys.sp_cdc_enable_db`, then `sys.sp_cdc_enable_table` per table.
 - A user that can read the `cdc` schema.
 - **The signalling table enabled for CDC, with INSERT and DELETE for the
@@ -342,8 +360,7 @@ that source uses a colliding id, MySQL disconnects one of them.
   older than its `retention` (default 4320 minutes, 3 days). Changes Debezium
   has not read by then are lost. Keep it longer than your longest pause or
   outage: `EXEC sys.sp_cdc_change_job @job_type = 'cleanup', @retention = <minutes>;`
-  (check with `EXEC sys.sp_cdc_help_jobs;`). The preflight cannot check this one
-  yet, because it does not connect to SQL Server sources.
+  (check with `EXEC sys.sp_cdc_help_jobs;`). The preflight does not check this one.
 
 ### Oracle — preview
 
@@ -353,8 +370,15 @@ Oracle client needed), but it has not yet been deployed through a link.
 
 - ARCHIVELOG mode, `archivelog retention hours` set (24 or more, for the same
   reason as MySQL binlog retention).
-- `ALTER TABLE <t> ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS` per captured table —
-  database-level minimal logging is not enough.
+- Database-level minimal supplemental logging (`ALTER DATABASE ADD SUPPLEMENTAL
+  LOG DATA`; on RDS `EXEC rdsadmin.rdsadmin_util.alter_supplemental_logging('ADD')`),
+  **and** `ALTER TABLE <t> ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS` per captured
+  table. Without the table-level logging every UPDATE carries only the changed
+  columns, and the cache would show the others as empty.
+- A non-CDB database. Multitenant (CDB/PDB, every `-cdb` RDS engine) is refused.
+- A primary key on every captured table.
+- When the control plane can reach the source, the deploy preflight checks all
+  of these and blocks the deploy, naming the statement to run.
 - A user with Debezium's documented grants (Debezium 3.0 Oracle connector,
   "Creating the connector's LogMiner user"): `CREATE SESSION`, `SET CONTAINER`
   (CDB only), `FLASHBACK ANY TABLE`, `SELECT ANY TABLE`, `SELECT_CATALOG_ROLE`,

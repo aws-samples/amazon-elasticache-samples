@@ -388,11 +388,32 @@ class TableNamingTest(unittest.TestCase):
         self.assertEqual(rows[0]['qualified'], 'Other.orders')
 
     def test_three_part_name_allowed_only_for_sqlserver(self):
-        rows = resolve_tables(['Inventory.dbo.orders'], 'sqlserver', 'X', 'dbo')
+        rows = resolve_tables(['Inventory.dbo.orders'], 'sqlserver', 'inventory', 'dbo')
         self.assertEqual(rows[0]['topic_suffix'], 'Inventory.dbo.orders')
+        self.assertEqual(rows[0]['qualified'], 'dbo.orders')
         with self.assertRaises(ResolutionError) as ctx:
             resolve_tables(['a.b.c'], 'mysql', 'Inventory', None)
         self.assertIn('three parts', str(ctx.exception))
+
+    def test_sqlserver_table_in_another_database_is_refused(self):
+        # Review MS-3: the loader reads source.database and Debezium captures only
+        # that database, so the table would be loaded from the wrong one.
+        with self.assertRaises(ResolutionError) as ctx:
+            resolve_tables(['Other.dbo.orders'], 'sqlserver', 'Main', 'dbo')
+        self.assertIn("link's database is 'Main'", str(ctx.exception))
+
+    def test_editions_without_change_capture_are_refused(self):
+        # Review MS-5 and OR-4: refused at resolve, not after the stacks exist.
+        for raw, says in (('sqlserver-ex', 'Express'), ('sqlserver-web', 'Web edition'),
+                          ('oracle-ee-cdb', 'multitenant'), ('oracle-se2-cdb', 'multitenant'),
+                          ('custom-oracle-ee-cdb', 'multitenant')):
+            with self.assertRaises(ResolutionError) as ctx:
+                engine_family(raw)
+            self.assertIn(says, str(ctx.exception), raw)
+        for raw, family in (('sqlserver-se', 'sqlserver'), ('sqlserver-ee', 'sqlserver'),
+                            ('custom-sqlserver-ee', 'sqlserver'), ('oracle-ee', 'oracle'),
+                            ('oracle-se2', 'oracle')):
+            self.assertEqual(engine_family(raw), family, raw)
 
     def test_schemaless_engine_without_schema_is_an_error(self):
         with self.assertRaises(ResolutionError) as ctx:

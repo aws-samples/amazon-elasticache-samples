@@ -23,8 +23,8 @@ The rules that follow from that, all enforced below:
 Engine support differs by engine, and this module reports that accurately:
     MySQL / Aurora MySQL   pymysql        in backend/requirements.txt
     PostgreSQL / Aurora PG psycopg2       in backend/requirements.txt
-    SQL Server             pymssql        NOT installed -- type the names
-    Oracle                 oracledb       NOT installed -- type the names
+    SQL Server             pymssql        in backend/requirements.txt
+    Oracle                 oracledb       in backend/requirements.txt (thin mode)
 Adding a driver is a one-line requirements change, but claiming support we have
 not got would turn a clear "type the names" into a stack trace.
 """
@@ -35,6 +35,7 @@ from .resolve import (
     ENGINE_FACTS,
     Clients,
     ResolutionError,
+    describe_external_source,
     describe_source,
     engine_family,
 )
@@ -79,7 +80,7 @@ def _scrub(text, password):
     return out
 
 
-def read_credential(clients, secret_arn):
+def read_credential(clients, secret_arn, json_key=None):
     """Username and password from a secret, accepting both shapes in use.
 
     RDS-managed secrets hold JSON with `username` and `password`. Manually created ones
@@ -121,7 +122,7 @@ def read_credential(clients, secret_arn):
             # judgement the Go sink makes about auth tokens.
             return None, raw
         if isinstance(document, dict):
-            password = document.get('password')
+            password = document.get(json_key or 'password')
             if not password:
                 raise ResolutionError(
                     'the credential {} is JSON with no "password" field'.format(
@@ -132,12 +133,27 @@ def read_credential(clients, secret_arn):
     return None, raw
 
 
-def _connect(family, driver, host, port, user, password, database):
+def _connect(family, driver, host, port, user, password, database, tls=True):
     """Open a connection, or raise the driver's own error for classification.
 
     Over verified TLS: the source is an RDS endpoint, whose certificate must
     chain to the RDS CA bundle and name the host (sourcetls)."""
     from .sourcetls import mysql_tls, postgresql_tls
+    # SQL Server and Oracle connect the way the bulk loader does, so the check
+    # sees what the pipeline will see.
+    if family == 'sqlserver':
+        return driver.connect(
+            server=host, port=str(port or 1433), user=user, password=password,
+            database=database or 'master', login_timeout=CONNECT_TIMEOUT_SEC,
+            timeout=QUERY_TIMEOUT_SEC, autocommit=True,
+            # Encrypted unless the link says the source has no TLS.
+            encryption='require' if tls else None)
+    if family == 'oracle':
+        connection = driver.connect(
+            user=user, password=password, host=host, port=int(port or 1521),
+            service_name=database, tcp_connect_timeout=CONNECT_TIMEOUT_SEC)
+        connection.call_timeout = QUERY_TIMEOUT_SEC * 1000
+        return connection
     if family == 'mysql':
         return driver.connect(
             host=host, port=int(port or 3306), user=user, password=password,
@@ -170,7 +186,9 @@ def _classify(family, exc, host, port, user, password):
     label = ENGINE_FACTS[family]['label']
 
     if 'timed out' in lowered or 'timeout' in lowered or "can't connect" in lowered \
-            or 'could not connect' in lowered or 'connection refused' in lowered:
+            or 'could not connect' in lowered or 'connection refused' in lowered \
+            or 'cannot connect' in lowered or 'unable to connect' in lowered \
+            or 'dpy-6005' in lowered:
         return {
             'stage': 'connect',
             'error': 'could not reach {} at {}:{} within {}s'.format(
@@ -194,7 +212,8 @@ def _classify(family, exc, host, port, user, password):
             'detail': text,
         }
     if 'access denied' in lowered or 'password authentication failed' in lowered \
-            or 'authentication failed' in lowered:
+            or 'authentication failed' in lowered or 'login failed' in lowered \
+            or 'ora-01017' in lowered:
         return {
             'stage': 'authenticate',
             'error': '{} rejected the credential for user {!r}'.format(label, user),
@@ -254,7 +273,7 @@ SELECT c.relname,
 """
 
 _PG_COLUMNS = """
-SELECT table_name, column_name, data_type, is_nullable
+SELECT table_name, column_name, data_type, is_nullable, is_generated
   FROM information_schema.columns
  WHERE table_schema = %s
  ORDER BY table_name, ordinal_position
@@ -344,13 +363,15 @@ def _postgresql_catalogue(connection, schema):
                         'columns': [], 'primary_key': []}
         if len(row) > 2 and row[2] == 'p':
             tables[name]['partitioned'] = True
-    for name, column, data_type, nullable in _rows(
-            connection, _PG_COLUMNS, (schema,)):
+    for row in _rows(connection, _PG_COLUMNS, (schema,)):
+        name, column, data_type, nullable = row[:4]
+        generated = row[4] if len(row) > 4 else None
         entry = tables.get(name)
         if entry is None:
             continue
         entry['columns'].append({'name': column, 'type': data_type,
-                                 'nullable': nullable == 'YES'})
+                                 'nullable': nullable == 'YES',
+                                 'generated': str(generated or '').upper() == 'ALWAYS'})
     for name, column in _rows(connection, _PG_PRIMARY_KEYS, (schema,)):
         entry = tables.get(name)
         if entry is not None:
@@ -432,6 +453,237 @@ def _postgresql_publications(connection):
 # These are the settings that decide whether change capture can work at all, and
 # checking them here reports a problem on the form instead of in a deploy that
 # fails twenty minutes later. Read-only; nothing is changed.
+
+# ── SQL Server ─────────────────────────────────────────────────────────────
+_MS_TABLES = """
+SELECT t.name, SUM(p.rows), t.is_tracked_by_cdc
+FROM sys.tables t
+JOIN sys.schemas s ON s.schema_id = t.schema_id
+LEFT JOIN sys.partitions p ON p.object_id = t.object_id AND p.index_id IN (0, 1)
+WHERE s.name = %s
+GROUP BY t.name, t.is_tracked_by_cdc
+"""
+_MS_COLUMNS = """
+SELECT t.name, c.name, ty.name, c.is_nullable
+FROM sys.columns c
+JOIN sys.tables t ON t.object_id = c.object_id
+JOIN sys.schemas s ON s.schema_id = t.schema_id
+JOIN sys.types ty ON ty.user_type_id = c.user_type_id
+WHERE s.name = %s
+ORDER BY t.name, c.column_id
+"""
+_MS_PRIMARY_KEYS = """
+SELECT t.name, c.name
+FROM sys.indexes i
+JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+JOIN sys.tables t ON t.object_id = i.object_id
+JOIN sys.schemas s ON s.schema_id = t.schema_id
+WHERE i.is_primary_key = 1 AND s.name = %s
+ORDER BY t.name, ic.key_ordinal
+"""
+_MS_SCHEMAS = 'SELECT name FROM sys.schemas'
+
+
+def _sqlserver_catalogue(connection, schema):
+    tables = {}
+    for name, row_estimate, tracked in _rows(connection, _MS_TABLES, (schema,)):
+        tables[name] = {'table': name, 'row_estimate': row_estimate,
+                        'columns': [], 'primary_key': [],
+                        # Change data capture is per table: a table without it is
+                        # loaded once and never updated (review MS-5).
+                        'cdc_tracked': bool(tracked)}
+    for name, column, data_type, nullable in _rows(connection, _MS_COLUMNS, (schema,)):
+        entry = tables.get(name)
+        if entry is not None:
+            entry['columns'].append({'name': column, 'type': data_type,
+                                     'nullable': bool(nullable)})
+    for name, column in _rows(connection, _MS_PRIMARY_KEYS, (schema,)):
+        entry = tables.get(name)
+        if entry is not None:
+            entry['primary_key'].append(column)
+    return tables
+
+
+def _sqlserver_prerequisites(connection):
+    """Change data capture on the database, the edition, and SQL Server Agent.
+
+    Blocks: without any of them the capture job never writes a change, and
+    Debezium reports nothing (docs/prerequisites.md)."""
+    checks = []
+    try:
+        enabled = _rows(connection, 'SELECT is_cdc_enabled FROM sys.databases '
+                                    'WHERE name = DB_NAME()')[0][0]
+        ok = bool(enabled)
+        checks.append({
+            'key': 'cdc_database',
+            'name': 'change data capture is enabled on the database',
+            'ok': ok, 'block': not ok,
+            'detail': 'is_cdc_enabled={}'.format(int(bool(enabled))),
+            'fix': None if ok else
+            "Run EXEC sys.sp_cdc_enable_db (on RDS: EXEC msdb.dbo.rds_cdc_enable_db "
+            "'<database>'), then enable each table with sys.sp_cdc_enable_table."})
+    except Exception:  # noqa: BLE001
+        checks.append({'key': 'cdc_database',
+                       'name': 'change data capture is enabled on the database',
+                       'ok': None, 'detail': 'could not read sys.databases'})
+    try:
+        edition = str(_rows(connection, "SELECT CAST(SERVERPROPERTY('Edition') "
+                                        "AS nvarchar(128))")[0][0] or '')
+        bad = 'express' in edition.lower() or 'web' in edition.lower()
+        checks.append({
+            'name': 'the edition supports change data capture',
+            'ok': not bad, 'block': bad, 'detail': edition,
+            'fix': None if not bad else
+            'Express has no SQL Server Agent and Web has no change data capture. '
+            'Use Standard or Enterprise.'})
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        rows = _rows(connection, "SELECT status_desc FROM sys.dm_server_services "
+                                 "WHERE servicename LIKE 'SQL Server Agent%'")
+    except Exception:  # noqa: BLE001
+        rows = None      # needs VIEW SERVER STATE; not a reason to block
+    if rows:
+        status = str(rows[0][0] or '')
+        ok = status.lower() == 'running'
+        checks.append({
+            'key': 'agent',
+            'name': 'SQL Server Agent is running', 'ok': ok, 'block': not ok,
+            'detail': 'status={}'.format(status),
+            'fix': None if ok else
+            'Start SQL Server Agent. The change data capture job runs in it; '
+            'without it nothing is captured, silently.'})
+    return checks
+
+
+# The database's change data capture job, cdc.<database>_capture. Agent can be
+# running while this job is stopped or disabled: Debezium then keeps polling the
+# change tables and writing heartbeats, sys.dm_cdc_errors stays empty, and
+# nothing new is ever captured. sysjobactivity keeps a row per job per Agent
+# session and old sessions keep stop_execution_date NULL forever, so only the
+# current session's row says whether the job is running. The verify task runs
+# the same query (verify.py MSSQL_CAPTURE_JOB_SQL; a test keeps them equal).
+MS_CAPTURE_JOB_SQL = """
+SELECT j.name, j.enabled, c.continuous,
+       CASE WHEN a.start_execution_date IS NOT NULL AND a.stop_execution_date IS NULL
+            THEN 1 ELSE 0 END AS running
+FROM msdb.dbo.cdc_jobs c
+JOIN msdb.dbo.sysjobs j ON j.job_id = c.job_id
+LEFT JOIN msdb.dbo.sysjobactivity a ON a.job_id = c.job_id
+ AND a.session_id = (SELECT MAX(session_id) FROM msdb.dbo.syssessions)
+WHERE c.database_id = DB_ID() AND c.job_type = N'capture'
+"""
+
+
+def _sqlserver_capture_job(connection):
+    """{'readable': True, 'jobs': [{name, enabled, continuous, running}]}, or
+    {'readable': False, 'error': <exception class name>}. Never raises.
+
+    Reading msdb needs SELECT on cdc_jobs, sysjobs and sysjobactivity, which a
+    least-privilege link user may lack; the preflight then warns instead of
+    blocking. Only the class name is kept, so no driver text (which could hold
+    connection details) leaves this module."""
+    try:
+        rows = _rows(connection, MS_CAPTURE_JOB_SQL)
+    except Exception as exc:  # noqa: BLE001
+        return {'readable': False, 'error': type(exc).__name__}
+    jobs = []
+    for row in rows:
+        name, enabled, continuous, running = row[:4]
+        jobs.append({'name': str(name), 'enabled': bool(enabled),
+                     'continuous': bool(continuous), 'running': bool(running)})
+    return {'readable': True, 'jobs': jobs}
+
+
+# ── Oracle ─────────────────────────────────────────────────────────────────
+_ORA_TABLES = 'SELECT table_name, num_rows FROM all_tables WHERE owner = :1'
+_ORA_COLUMNS = ('SELECT table_name, column_name, data_type, nullable FROM all_tab_columns '
+                'WHERE owner = :1 ORDER BY table_name, column_id')
+_ORA_PRIMARY_KEYS = """
+SELECT cc.table_name, cc.column_name
+FROM all_constraints c
+JOIN all_cons_columns cc ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name
+WHERE c.constraint_type = 'P' AND c.owner = :1
+ORDER BY cc.table_name, cc.position
+"""
+_ORA_ALL_COLUMN_LOGGING = ("SELECT table_name FROM all_log_groups WHERE owner = :1 "
+                           "AND log_group_type = 'ALL COLUMN LOGGING'")
+_ORA_DATABASE = ('SELECT log_mode, supplemental_log_data_min, supplemental_log_data_all, cdb '
+                 'FROM v$database')
+
+
+def _oracle_catalogue(connection, schema):
+    tables = {}
+    for name, row_estimate in _rows(connection, _ORA_TABLES, (schema,)):
+        tables[name] = {'table': name, 'row_estimate': row_estimate,
+                        'columns': [], 'primary_key': []}
+    for name, column, data_type, nullable in _rows(connection, _ORA_COLUMNS, (schema,)):
+        entry = tables.get(name)
+        if entry is not None:
+            entry['columns'].append({'name': column, 'type': data_type,
+                                     'nullable': nullable == 'Y'})
+    for name, column in _rows(connection, _ORA_PRIMARY_KEYS, (schema,)):
+        entry = tables.get(name)
+        if entry is not None:
+            entry['primary_key'].append(column)
+    return tables
+
+
+def _oracle_capture_details(connection, schema, tables):
+    """Per-table all-column supplemental logging, unless the database logs all
+    columns already. Without it an UPDATE carries only the changed columns, and
+    the sink writes the others as empty (review OR-1)."""
+    try:
+        row = _rows(connection, _ORA_DATABASE)[0]
+    except Exception:  # noqa: BLE001
+        return
+    if str(row[2] or '').upper() == 'YES':
+        for entry in tables.values():
+            entry['all_columns_logged'] = True
+        return
+    try:
+        logged = {r[0] for r in _rows(connection, _ORA_ALL_COLUMN_LOGGING, (schema,))}
+    except Exception:  # noqa: BLE001
+        return
+    for name, entry in tables.items():
+        entry['all_columns_logged'] = name in logged
+
+
+def _oracle_prerequisites(connection):
+    """Archive logging, minimal supplemental logging and a non-CDB database.
+
+    Blocks: LogMiner reads archived redo, Debezium refuses to start without
+    minimal supplemental logging, and a CDB needs settings ECDL does not set
+    (review OR-4)."""
+    try:
+        log_mode, minimal, _all, cdb = _rows(connection, _ORA_DATABASE)[0]
+    except Exception:  # noqa: BLE001
+        return [{'name': 'Oracle logging settings', 'ok': None,
+                 'detail': 'could not read v$database (the user needs SELECT on it, '
+                           'as Debezium does)'}]
+    checks = []
+    ok = str(log_mode or '').upper() == 'ARCHIVELOG'
+    checks.append({
+        'name': 'the database is in ARCHIVELOG mode', 'ok': ok, 'block': not ok,
+        'detail': 'log_mode={}'.format(log_mode),
+        'fix': None if ok else
+        'Turn on archive logging (on RDS: set a backup retention period of at '
+        'least one day).'})
+    ok = str(minimal or '').upper() in ('YES', 'IMPLICIT')
+    checks.append({
+        'name': 'minimal supplemental logging is on', 'ok': ok, 'block': not ok,
+        'detail': 'supplemental_log_data_min={}'.format(minimal),
+        'fix': None if ok else
+        "ALTER DATABASE ADD SUPPLEMENTAL LOG DATA (on RDS: EXEC "
+        "rdsadmin.rdsadmin_util.alter_supplemental_logging('ADD'))."})
+    ok = str(cdb or 'NO').upper() != 'YES'
+    checks.append({
+        'name': 'the database is not a multitenant container (CDB)',
+        'ok': ok, 'block': not ok, 'detail': 'cdb={}'.format(cdb),
+        'fix': None if ok else 'ECDL captures from non-CDB Oracle only.'})
+    return checks
+
 
 def _mysql_prerequisites(connection):
     checks = []
@@ -765,7 +1017,7 @@ def _postgresql_slot_checks(connection):
 # ── entry point ────────────────────────────────────────────────────────────
 
 def list_tables(source_arn, secret_arn, database=None, schema=None, region=None,
-                clients=None, driver=None):
+                clients=None, driver=None, source_cfg=None):
     """Tables, columns, primary keys and capture prerequisites for a source.
 
     Always returns a dict. `listed` says whether the catalogue was read; when it
@@ -775,8 +1027,10 @@ def list_tables(source_arn, secret_arn, database=None, schema=None, region=None,
     """
     if clients is None:
         clients = Clients(region=region)
-
-    source = describe_source(clients, source_arn)
+    # An external source has no ARN: its engine, host and port are in the link.
+    external = (source_cfg or {}).get('kind') == 'external'
+    source = (describe_external_source(source_cfg) if external
+              else describe_source(clients, source_arn))
     family = engine_family(source.get('engine_raw'))
     facts = ENGINE_FACTS[family]
 
@@ -818,14 +1072,15 @@ def list_tables(source_arn, secret_arn, database=None, schema=None, region=None,
                              'driver. To enable listing, add {} to '
                              'backend/requirements.txt.'.format(package))
 
-    if not namespace:
+    if not namespace and family != 'oracle':
         return dict(base, stage='input',
                     error='no {} to inspect'.format(namespace_kind),
                     hint='Set source.{} in the link. RDS reports no default '
                          'database name for most Aurora clusters, which is why '
                          'it has to be given.'.format(namespace_kind))
 
-    username, password = read_credential(clients, secret_arn)
+    username, password = read_credential(
+        clients, secret_arn, json_key=(source_cfg or {}).get('secret_json_key'))
     # A secret holding only a password is the common shape, so the username falls
     # back to the admin user RDS reported. Resolution already surfaces that name.
     username = username or source.get('username')
@@ -835,6 +1090,10 @@ def list_tables(source_arn, secret_arn, database=None, schema=None, region=None,
                     hint='Either the secret needs a "username" field or '
                          'source.username must be set in the link.')
 
+    if family == 'oracle':
+        # Unquoted Oracle names are upper case; the schema defaults to the user's.
+        namespace = (namespace or username).upper()
+        base['namespace'] = namespace
     connect_database = database or source.get('database_name')
     if family == 'postgresql' and not connect_database:
         # PostgreSQL has no concept of connecting without a database, and the
@@ -847,7 +1106,7 @@ def list_tables(source_arn, secret_arn, database=None, schema=None, region=None,
     try:
         connection = _connect(family, driver, source.get('endpoint'),
                               source.get('port'), username, password,
-                              connect_database)
+                              connect_database, tls=source.get('tls', True) is not False)
     except ResolutionError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -855,11 +1114,22 @@ def list_tables(source_arn, secret_arn, database=None, schema=None, region=None,
                                       source.get('port'), username, password))
 
     try:
-        publications = publication_options = None
+        publications = publication_options = capture_job = None
         if family == 'mysql':
             tables = _mysql_catalogue(connection, namespace)
             prerequisites = _mysql_prerequisites(connection)
             schemas = []
+        elif family == 'sqlserver':
+            tables = _sqlserver_catalogue(connection, namespace)
+            prerequisites = _sqlserver_prerequisites(connection)
+            schemas = [row[0] for row in _rows(connection, _MS_SCHEMAS)]
+            # Last, so a failure here cannot abort the queries above.
+            capture_job = _sqlserver_capture_job(connection)
+        elif family == 'oracle':
+            tables = _oracle_catalogue(connection, namespace)
+            prerequisites = _oracle_prerequisites(connection)
+            schemas = []
+            _oracle_capture_details(connection, namespace, tables)
         else:
             tables = _postgresql_catalogue(connection, namespace)
             prerequisites = _postgresql_prerequisites(connection)
@@ -902,6 +1172,10 @@ def list_tables(source_arn, secret_arn, database=None, schema=None, region=None,
         # one these checks ran as: the link's own credential.
         extra = {'publications': publications, 'user': username,
                  'publication_options': publication_options}
+    elif family == 'sqlserver':
+        # For the preflight's capture job check (preflight.py
+        # sqlserver_capture_findings).
+        extra = {'capture_job': capture_job}
     return dict(base, listed=True, tables=listed, schemas=schemas,
                 prerequisites=prerequisites,
                 count=len(listed), **extra)

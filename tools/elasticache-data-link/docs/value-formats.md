@@ -19,7 +19,9 @@ writes the same text (`data-plane/bulk-loader/cdc_values.py`).
 | MySQL `TIMESTAMP(n)` | ISO 8601 in UTC, `n` fractional digits | `2026-11-11T16:34:00Z` |
 | PostgreSQL `timestamptz(n)` (default 6) | ISO 8601 in UTC, `n` fractional digits (none for 0) | `2024-03-05T06:07:08.120000Z` |
 | SQL Server `datetimeoffset` | ISO 8601 at the value's own offset, trailing zeros dropped | `2024-03-05T11:37:08.12+05:30` |
-| Oracle `TIMESTAMP WITH LOCAL TIME ZONE` | ISO 8601 in UTC, trailing zeros dropped | `2024-03-05T06:07:08.12Z` |
+| Oracle `TIMESTAMP(n) WITH LOCAL TIME ZONE` | ISO 8601 in UTC, `n` fractional digits | `2024-03-05T06:07:08.120000Z` |
+| Oracle `TIMESTAMP(n) WITH TIME ZONE` | ISO 8601 at the value's own offset, `n` fractional digits (`Z` for +00:00) | `2024-03-05T11:37:08.120000+05:30` |
+| Oracle `INTERVAL` | microseconds (a month is 30.4375 days) | `93784500000` |
 | MySQL zero date (`0000-00-00`, or a zero month or day) in `DATE` / `DATETIME` | empty (NULL) if the column is nullable, else `0` | |
 | MySQL zero `TIMESTAMP` | the epoch | `1970-01-01T00:00:00Z` |
 | MySQL `BIGINT UNSIGNED` | the exact value | `18446744073709551615` |
@@ -38,16 +40,33 @@ writes the same text (`data-plane/bulk-loader/cdc_values.py`).
 | `FLOAT`, `DOUBLE`, `REAL` | Java's number format | `1.23456789E7` |
 | MySQL `JSON` | the server's JSON text without whitespace | `{"a":null,"b":[1,2.5]}` |
 | PostgreSQL arrays | compact JSON | `[1,"a"]` |
+| PostgreSQL `float4[]`/`float8[]`, `numeric[]`, `uuid[]`, `bytea[]`, enum arrays | numbers as Java writes them; numeric, uuid, base64 and enum labels as strings | `[1.0E7,2.0]`, `["1.50"]` |
+| PostgreSQL `numeric` NaN and infinities | Debezium's names | `NAN`, `POSITIVE_INFINITY`, `NEGATIVE_INFINITY` |
 | `NULL` | empty string | |
 
-Limits. A NULL and an empty string are stored the same way. SQL Server
-`datetime2(7)` and Oracle `TIMESTAMP(7-9)` keep only microseconds when loaded,
-because the Python drivers return no more. MySQL `BIGINT UNSIGNED` is
+MySQL `JSON` is the server's text without whitespace, with doubles as the binlog
+reader writes them (`1e20` is `100000000000000000000`). Two limits: a date or time
+inside a JSON document keeps MySQL's `.000000` when loaded, while CDC drops a zero
+fraction; and a backfill (`ecdl signal snapshot`) writes JSON as the server prints
+it, with spaces, until the row next changes. Spatial columns are Debezium's struct,
+`{"srid":4326,"wkb":"..."}` (a POINT adds `x` and `y`; SRID 0 is `null`).
+
+MySQL `FLOAT` is written as Java's `Float.toString` of the stored 4-byte value
+(`3.1415927`), and `FLOAT(M,D)` as that value widened to a double, by the
+loader and CDC alike; the loader reads FLOAT as `col + 0e0`, because MySQL's text
+protocol prints only 6 digits. A `BOOLEAN` column is always `1`/`0` and `REAL`
+a double, also when the column was added by DDL after capture started.
+
+Limits. A NULL and an empty string are stored the same way. Oracle
+`TIMESTAMP(7-9)` keeps only microseconds when loaded, because the Python driver
+returns no more. SQL Server `datetime2`, `time` and `datetimeoffset` with more
+than 3 fractional digits are read as text, so every digit is kept, keys
+included (before 0.2.41 the 7th digit was lost: reload such a table). MySQL `BIGINT UNSIGNED` is
 exact since 0.2.36 (`bigint.unsigned.handling.mode=precise` with the JSON
 converter's `decimal.format=NUMERIC`); before, values from 2^63 were cached as
 negative numbers, keys included: reload a table with such values. A NOT NULL MySQL zero date
 whose column has a non-zero `DEFAULT` is written as the epoch; CDC may send the
-default instead. Oracle `TIMESTAMP WITH TIME ZONE` and PostgreSQL types not
+default instead. PostgreSQL types not
 listed here (for example `point` or PostGIS) are written as the driver prints
 them and may differ from CDC; the loader log names such columns
 (`note: written as the driver prints them`).

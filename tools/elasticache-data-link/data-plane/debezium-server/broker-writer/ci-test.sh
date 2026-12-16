@@ -25,7 +25,7 @@ CP="$WORK/lib/*"
 javac --release 21 -Xlint:all,-processing,-serial,-path,-classfile -cp "$CP" -d "$WORK/out" \
   $(find "$HERE/src/main" -name '*.java')
 javac --release 21 -cp "$WORK/out:$CP" -d "$WORK/test" $(find "$HERE/src/test" -name '*.java')
-for t in EcdlStreamWriterTest EcdlOffsetBackingStoreTest EcdlSchemaHistoryTest; do
+for t in EcdlStreamWriterTest EcdlOffsetBackingStoreTest EcdlSchemaHistoryTest EcdlMySqlTypesConverterTest; do
   java -cp "$WORK/test:$WORK/out:$CP" "io.debezium.server.redis.$t"
 done
 if [ -n "${ECDL_IT_VALKEY:-}" ] && [ -n "${ECDL_IT_VALKEY2:-}" ]; then

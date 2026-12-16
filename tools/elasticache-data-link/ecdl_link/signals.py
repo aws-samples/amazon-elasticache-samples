@@ -263,6 +263,21 @@ def mysql_signal_grant_sql(collection, user):
     who = "'{}'@'%'".format(user) if sqlident.is_safe(user or '') else "'<the CDC user>'@'%'"
     return 'GRANT SELECT, INSERT ON {} TO {};'.format(collection, who)
 
+def oracle_signal_grant_sql(collection, user):
+    """The grant Debezium needs on an Oracle signalling table (review OR-8).
+
+    An incremental snapshot writes its window markers into the table, and
+    Debezium's documented LogMiner grants (SELECT ANY TABLE, ...) do not include
+    INSERT. Needed when the table is in another schema than the CDC user's own."""
+    collection = _checked_collection(collection)
+    parts = collection.split('.')
+    table = '.'.join(parts[-2:])
+    who = user.upper() if sqlident.is_safe(user or '') else '<the CDC user>'
+    if len(parts) >= 2 and user and parts[-2].upper() == user.upper():
+        return '-- The signalling table is in the CDC user\'s own schema: no grant needed.'
+    return 'GRANT SELECT, INSERT, DELETE ON {} TO {};'.format(table, who)
+
+
 # ── PostgreSQL: the publication and the signalling table's grant ──────────
 #
 # PostgreSQL sends a logical-replication client only the tables in the
