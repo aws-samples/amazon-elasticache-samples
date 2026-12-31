@@ -3437,6 +3437,9 @@ def bytes_to_gb_string_with_limit_note(num_bytes):
 def print_summary(cluster_data, all_node_data, keyspace_summary, quiet=False, cluster_update_info=None, legacy_units=False):
     """
     Print a comprehensive summary of the cluster assessment results.
+
+    This also computes the summary_metric_* fields written to the reports, so it always runs;
+    quiet only silences the console output.
     
     Args:
         cluster_data: Dictionary containing cluster-level metrics and info
@@ -3444,10 +3447,19 @@ def print_summary(cluster_data, all_node_data, keyspace_summary, quiet=False, cl
         keyspace_summary: Dictionary containing keyspace analysis results
         quiet: Whether to suppress detailed output
     """
-    
-    if quiet:
-        return
-    
+    global console
+    if not quiet:
+        return _print_summary(cluster_data, all_node_data, keyspace_summary, cluster_update_info, legacy_units)
+    loud = console
+    console = Console(file=io.StringIO())
+    try:
+        return _print_summary(cluster_data, all_node_data, keyspace_summary, cluster_update_info, legacy_units)
+    finally:
+        console = loud
+
+
+def _print_summary(cluster_data, all_node_data, keyspace_summary, cluster_update_info=None, legacy_units=False):
+    """Body of print_summary; print_summary redirects the console when quiet."""
     engine_versions = set()
     eviction_policies = set()
     persistence_modes = set()

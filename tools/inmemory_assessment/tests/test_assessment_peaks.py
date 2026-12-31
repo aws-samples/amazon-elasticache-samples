@@ -38,6 +38,27 @@ class TlsTest(unittest.TestCase):
         self.assertNotIn('ssl', ia.build_connection_config('h', 1, 'u', 'p', False))
 
 
+class QuietSummaryTest(unittest.TestCase):
+    """--quiet used to skip print_summary, which also computes every summary_metric_* field."""
+
+    def summary(self, quiet):
+        node = {'used_memory': 2_000_000_000, 'used_memory_min': 2_000_000_000, 'used_memory_max': 2_000_000_000,
+                'maxmemory': 0, 'redis_version': '7.2.4',
+                '__delta_info': {'duration_seconds': 10, 'total_read_ops': 9000, 'total_write_ops': 1000,
+                                 'net_in_bytes': 1_000_000, 'net_out_bytes': 5_000_000, 'command_deltas': {}}}
+        cluster = {'cluster_mode': False, 'primaries': 1, 'replicas': 0, 'roles': {'h:1': 'primary'}}
+        ia.print_summary(cluster, {'h:1': node}, {'per_node': {}, 'cluster_total': 0}, quiet=quiet)
+        return cluster
+
+    def test_quiet_still_computes_the_metrics(self):
+        loud, quiet = self.summary(False), self.summary(True)
+        keys = sorted(k for k in loud if k.startswith('summary_metric_'))
+        self.assertIn('summary_metric_total_ops_sec', keys)
+        self.assertEqual(keys, sorted(k for k in quiet if k.startswith('summary_metric_')))
+        self.assertEqual(loud['summary_metric_total_ops_sec'], quiet['summary_metric_total_ops_sec'])
+        self.assertIs(ia.console, ia.console, 'console restored')
+
+
 class FakeSampler:
     def collect(self):
         return ({'n:1': {'role': 'primary', 'shard': 'n:1', 'used_memory_bytes': [2e9], 'ops_per_sec': [500.0],

@@ -1629,10 +1629,16 @@ if __name__ == "__main__":
     # MaxTokensReachedException mid-generation.
     from strands.models.bedrock import BedrockModel
 
+    # The final report is one long generation; the default 60 s read timeout can expire
+    # before the model streams its first bytes, so allow up to 10 minutes per read.
+    from botocore.config import Config as BotoConfig
+
     bedrock_model = BedrockModel(
         model_id=args.model,
         region_name=args.region,
         max_tokens=args.max_tokens,
+        boto_client_config=BotoConfig(read_timeout=600, connect_timeout=30,
+                                      retries={'max_attempts': 3, 'mode': 'adaptive'}),
     )
 
     advisor = Agent(
