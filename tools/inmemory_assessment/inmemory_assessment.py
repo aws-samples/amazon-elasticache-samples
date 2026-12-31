@@ -29,6 +29,7 @@ from rich.table import Table
 from rich.logging import RichHandler
 
 from inmemory_assessment_metadata import APP_NAME, VERSION
+import workload_peaks
 
 app = typer.Typer(add_completion=False)
 console = Console()
@@ -410,6 +411,12 @@ def fmt_node(node_addr):
     # Maximum: 255.255.255.255:65535 = 21 chars, pad to 21 for consistency
     return f"[{node_addr:<21}]"
 
+# TLS verification settings, set once from the command line in main().
+# Certificates are verified by default; --tls-ca-file adds a private CA and
+# --tls-skip-verify turns verification off explicitly.
+TLS_SETTINGS = {'ca_file': None, 'skip_verify': False}
+
+
 def build_connection_config(host, port, user, password, tls, socket_timeout=None, cluster_mode=False):
     """Helper function to build redis-py connection configuration consistently"""
     config = {
@@ -426,8 +433,16 @@ def build_connection_config(host, port, user, password, tls, socket_timeout=None
     # Add TLS settings if needed
     if tls:
         config['ssl'] = True
-        config['ssl_check_hostname'] = False
-        config['ssl_cert_reqs'] = None
+        if TLS_SETTINGS['skip_verify']:
+            config['ssl_check_hostname'] = False
+            config['ssl_cert_reqs'] = None
+        else:
+            config['ssl_cert_reqs'] = 'required'
+            # Cluster nodes are often reached by IP address, which a certificate
+            # names only by host name: the chain is still verified for those.
+            config['ssl_check_hostname'] = not cluster_mode and not workload_peaks.is_ip(host)
+            if TLS_SETTINGS['ca_file']:
+                config['ssl_ca_certs'] = TLS_SETTINGS['ca_file']
     
     if cluster_mode:
         # For cluster mode, we need startup nodes
@@ -566,6 +581,11 @@ async def verify_authentication(host, port, user, password, tls, cluster_mode=No
             return False
         elif "timeout" in error_msg:
             logger.error(f"{fmt_node(node_addr)} Connection timeout: Host may be unreachable")
+            return False
+        elif "certificate verify failed" in error_msg:
+            logger.error(f"{fmt_node(node_addr)} TLS certificate not trusted: {str(e)}")
+            console.print("[bold yellow]The server's TLS certificate could not be verified. For a certificate from a "
+                          "private CA pass --tls-ca-file <ca.pem>; --tls-skip-verify turns verification off.[/bold yellow]")
             return False
         else:
             logger.error(f"{fmt_node(node_addr)} Connection failed: {str(e)}")
@@ -4334,6 +4354,58 @@ def print_summary(cluster_data, all_node_data, keyspace_summary, quiet=False, cl
             del cluster_data[k]
 
 
+def collect_peaks(sampler, metrics_source, host, history_days, replication_group_id,
+                  aws_region, aws_profile, quiet=False):
+    """Peak fields for sizing from the chosen source; falls back to the live samples."""
+    fallback = None
+    if metrics_source == "cloudwatch":
+        rg = replication_group_id or workload_peaks.replication_group_from_host(host)
+        try:
+            if not rg:
+                raise ValueError("pass --replication-group-id: the host name is not an ElastiCache endpoint")
+            import boto3
+            session = boto3.Session(profile_name=aws_profile) if aws_profile else boto3.Session()
+            region = aws_region or session.region_name
+            if not region:
+                raise ValueError("pass --aws-region (no AWS region is configured)")
+            series, window = workload_peaks.CloudWatchSource(
+                region, replication_group_id=rg, days=history_days, session=session).collect()
+            peaks = workload_peaks.cluster_peaks(series, window)
+            if peaks.get(workload_peaks.PEAK_PREFIX + "memory_gb") is None:
+                raise ValueError("CloudWatch returned no data for {}".format(rg))
+            return peaks
+        except Exception as exc:  # noqa: BLE001 - any failure falls back to live samples
+            fallback = "CloudWatch unavailable ({}); sized on live samples".format(str(exc)[:300])
+            logger.warning(fallback)
+            if not quiet:
+                console.print(f"[bold yellow]{fallback}[/bold yellow]")
+    series, window = sampler.collect()
+    peaks = workload_peaks.cluster_peaks(series, window)
+    if fallback:
+        peaks[workload_peaks.PEAK_PREFIX + "fallback_reason"] = fallback
+    return peaks
+
+
+def print_peaks(peaks, quiet=False):
+    if quiet or not peaks:
+        return
+    p = workload_peaks.PEAK_PREFIX
+    table = Table(title="Sizing peaks ({} from {}, {} samples per node)".format(
+        peaks.get(p + "percentile"), peaks.get(p + "source"), peaks.get(p + "samples_per_node")))
+    table.add_column("Metric")
+    table.add_column("Busiest shard / node", justify="right")
+    table.add_column("Cluster (x{} shards)".format(peaks.get(p + "shards")), justify="right")
+
+    def fmt(v, unit=""):
+        return "n/a" if v is None else "{:,.2f}{}".format(v, unit)
+
+    table.add_row("Memory (max)", fmt(peaks.get(p + "memory_gb_busiest_shard"), " GB"), fmt(peaks.get(p + "memory_gb"), " GB"))
+    table.add_row("Ops/sec", fmt(peaks.get(p + "ops_sec_busiest_shard")), fmt(peaks.get(p + "ops_sec")))
+    table.add_row("Engine CPU (% of one core)", fmt(peaks.get(p + "engine_cpu_pct"), "%"), "")
+    table.add_row("Network", fmt(peaks.get(p + "network_gbps_busiest_node"), " Gbps"), fmt(peaks.get(p + "network_gbps"), " Gbps"))
+    console.print(table)
+
+
 def version_callback(value: bool):
     if value:
         typer.echo(f"{APP_NAME} v{VERSION}")
@@ -4354,6 +4426,14 @@ async def main(
     quiet: bool = False,
     version: bool = False,
     legacy_units: bool = False,
+    metrics_source: str = "live",
+    history_days: int = 14,
+    replication_group_id: str = None,
+    aws_region: str = None,
+    aws_profile: str = None,
+    sample_interval: float = 10.0,
+    tls_ca_file: str = None,
+    tls_skip_verify: bool = False,
 ):
     """
     Main function to run the in-memory assessment tool.
@@ -4372,7 +4452,18 @@ async def main(
         quiet: Suppress progress output
         version: Show version information
         legacy_units: Use legacy traffic units (KB/sec, MB/sec) instead of default Gbps
+        metrics_source: Where sizing peaks come from: live (INFO samples during the window)
+            or cloudwatch (ElastiCache CloudWatch history)
+        history_days: Days of CloudWatch history to read
+        replication_group_id: ElastiCache replication group (default: from the host name)
+        aws_region / aws_profile: AWS settings for CloudWatch
+        sample_interval: Seconds between live INFO samples
+        tls_ca_file / tls_skip_verify: TLS certificate verification settings
     """
+    TLS_SETTINGS['ca_file'] = tls_ca_file
+    TLS_SETTINGS['skip_verify'] = tls_skip_verify
+    if tls and tls_skip_verify and not quiet:
+        console.print("[bold yellow]TLS certificate verification is OFF (--tls-skip-verify).[/bold yellow]")
     
     if version:
         console.print(f"{APP_NAME} v{VERSION}")
@@ -4448,6 +4539,27 @@ async def main(
             sys.exit(1)
         
         logger.info(f"Authentication verified for all {len(node_addrs)} nodes")
+
+    # Sample every node in the background for the whole measurement window, so sizing
+    # can use peaks (p99) instead of the window average.
+    def _sampler_connect(addr):
+        node_host, node_port = addr.rsplit(":", 1)
+        node_host = "127.0.0.1" if node_host == "localhost" else node_host
+        cfg = build_connection_config(node_host, int(node_port), user, password, tls,
+                                      socket_timeout=5000, cluster_mode=False)
+        return redis.Redis(**cfg)
+
+    def _sampler_discover():
+        if not cluster_data.get("cluster_mode", False):
+            return [], {}, {}
+        client = _sampler_connect(source_host)
+        try:
+            return workload_peaks.parse_cluster_nodes(client.execute_command("CLUSTER NODES"))
+        finally:
+            client.close()
+
+    sampler = workload_peaks.LiveSampler(node_addrs or [source_host], roles, _sampler_connect,
+                                         interval=sample_interval, discover=_sampler_discover).start()
 
     logger.info("Collecting node metrics and keyspace information...")
     keyspace_summary = {"per_node": {}, "cluster_total": 0}
@@ -4525,8 +4637,15 @@ async def main(
             if addr in delta_summary:
                 all_node_data[addr]["__delta_info"] = delta_summary[addr]
 
+    sampler.stop()
+
     logger.info("Generating cluster summary and reports...")
     print_summary(cluster_data, all_node_data, keyspace_summary, quiet, cluster_update_info, legacy_units)
+
+    peaks = collect_peaks(sampler, metrics_source, host, history_days, replication_group_id,
+                          aws_region, aws_profile, quiet)
+    cluster_data.update(peaks)
+    print_peaks(peaks, quiet)
     
     # Handle output file directory validation and creation
     # Check if user provided custom path with specific directory structure
@@ -4582,6 +4701,14 @@ def main_wrapper(
     quiet: bool = typer.Option(False, help="Suppress console output (only show final file locations)"),
     version: bool = typer.Option(None, "--version", callback=version_callback, is_eager=True),
     legacy_units: bool = typer.Option(False, "--legacy-units", help="Use legacy traffic units (KB/sec, MB/sec) instead of default Gbps"),
+    metrics_source: str = typer.Option("live", "--metrics-source", help="Where sizing peaks come from: live (INFO samples during the window) or cloudwatch (ElastiCache sources: days of CloudWatch history)"),
+    history_days: int = typer.Option(14, "--history-days", min=1, max=90, help="Days of CloudWatch history to read (1-90)"),
+    replication_group_id: str = typer.Option(None, "--replication-group-id", help="ElastiCache replication group for CloudWatch (default: read from the host name)"),
+    aws_region: str = typer.Option(None, "--aws-region", help="AWS region of the cluster, for CloudWatch"),
+    aws_profile: str = typer.Option(None, "--aws-profile", help="AWS profile, for CloudWatch"),
+    sample_interval: float = typer.Option(10.0, "--sample-interval", min=1.0, help="Seconds between live INFO samples for peaks"),
+    tls_ca_file: str = typer.Option(None, "--tls-ca-file", help="CA bundle for a server certificate from a private CA"),
+    tls_skip_verify: bool = typer.Option(False, "--tls-skip-verify", help="Do not verify the server certificate (not recommended)"),
 ):
     """A workload assessment tool for Valkey and Redis OSS clusters."""
     # Check if no arguments were provided (only script name in sys.argv)
@@ -4591,7 +4718,11 @@ def main_wrapper(
         subprocess.run([sys.argv[0], "--help"])
         raise typer.Exit()
     
-    asyncio.run(main(host, port, user, password, tls, output, json_output, duration, log_level, verbose, quiet, version, legacy_units))
+    if metrics_source not in ("live", "cloudwatch"):
+        raise typer.BadParameter("--metrics-source must be live or cloudwatch")
+    asyncio.run(main(host, port, user, password, tls, output, json_output, duration, log_level, verbose, quiet, version, legacy_units,
+                     metrics_source, history_days, replication_group_id, aws_region, aws_profile, sample_interval,
+                     tls_ca_file, tls_skip_verify))
 
 app.command()(main_wrapper)
 if __name__ == "__main__":
