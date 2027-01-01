@@ -4385,7 +4385,9 @@ def collect_peaks(sampler, metrics_source, host, history_days, replication_group
             peaks = workload_peaks.cluster_peaks(series, window)
             if peaks.get(workload_peaks.PEAK_PREFIX + "memory_gb") is None:
                 raise ValueError("CloudWatch returned no data for {}".format(rg))
-            return peaks
+            # Keep the live-window samples too: size on the higher of the two per metric.
+            live_series, live_window = sampler.collect()
+            return workload_peaks.combine_peaks(peaks, workload_peaks.cluster_peaks(live_series, live_window))
         except Exception as exc:  # noqa: BLE001 - any failure falls back to live samples
             fallback = "CloudWatch unavailable ({}); sized on live samples".format(str(exc)[:300])
             logger.warning(fallback)
@@ -4416,6 +4418,18 @@ def print_peaks(peaks, quiet=False):
     table.add_row("Engine CPU (% of one core)", fmt(peaks.get(p + "engine_cpu_pct"), "%"), "")
     table.add_row("Network", fmt(peaks.get(p + "network_gbps_busiest_node"), " Gbps"), fmt(peaks.get(p + "network_gbps"), " Gbps"))
     console.print(table)
+    if peaks.get(p + "sizing_from"):
+        cw, lv = workload_peaks.CLOUDWATCH_PREFIX, workload_peaks.LIVE_PREFIX
+        both = Table(title="CloudWatch vs live window (busiest shard / node); sizing uses the higher")
+        both.add_column("Metric")
+        both.add_column("CloudWatch ({} days)".format(peaks.get(cw + "window_days")), justify="right")
+        both.add_column("Live window", justify="right")
+        for label, field, unit in (("Memory", "memory_gb_busiest_shard", " GB"),
+                                   ("Ops/sec", "ops_sec_busiest_shard", ""),
+                                   ("Engine CPU", "engine_cpu_pct", "%"),
+                                   ("Network", "network_gbps_busiest_node", " Gbps")):
+            both.add_row(label, fmt(peaks.get(cw + field), unit), fmt(peaks.get(lv + field), unit))
+        console.print(both)
 
 
 def version_callback(value: bool):

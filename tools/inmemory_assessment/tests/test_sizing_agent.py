@@ -235,6 +235,20 @@ class ParseTest(unittest.TestCase):
         self.assertEqual((r['engine_cpu_pct_peak'], r['current_shards']), (72.0, 4), 'shards of the peak source')
         self.assertEqual(r['peaks']['source'], 'cloudwatch')
 
+    def test_both_sources_are_reported(self):
+        cluster = dict(self.BASE, summary_metric_peak_source='cloudwatch+live', summary_metric_peak_percentile='p99',
+                       summary_metric_peak_window_days=28, summary_metric_peak_memory_gb=9.5,
+                       summary_metric_peak_ops_sec=120_000.0, summary_metric_peak_engine_cpu_pct=60.0,
+                       summary_metric_peak_sizing_from='memory_gb=cloudwatch, ops_sec=live',
+                       summary_metric_cloudwatch_peak_ops_sec=80_000.0, summary_metric_live_peak_ops_sec=120_000.0)
+        path = assessment(cluster)
+        self.addCleanup(os.unlink, path)
+        r = agent.parse_migration_assessment(path)
+        self.assertIn('the higher of the two per metric (memory_gb=cloudwatch, ops_sec=live)', r['sizing_basis'])
+        self.assertEqual(r['cloudwatch_peaks'], {'ops_sec': 80_000.0})
+        self.assertEqual(r['live_window_peaks'], {'ops_sec': 120_000.0})
+        self.assertEqual(r['ops_sec_for_sizing'], 120_000.0)
+
     def test_live_peaks_never_size_below_the_window_maximum(self):
         cluster = dict(self.BASE, summary_metric_peak_source='live', summary_metric_peak_percentile='p99',
                        summary_metric_peak_samples_per_node=30, summary_metric_peak_memory_gb=4.0,

@@ -92,7 +92,11 @@ class CollectPeaksTest(unittest.TestCase):
             peaks = ia.collect_peaks(FakeSampler(), 'cloudwatch', 'master.orders.x.use1.cache.amazonaws.com',
                                      30, None, 'eu-west-1', None, quiet=True)
         self.assertEqual(captured, {'region': 'eu-west-1', 'rg': 'orders', 'days': 30})
-        self.assertEqual((peaks[self.P + 'source'], peaks[self.P + 'memory_gb']), ('cloudwatch', 6.0))
+        # CloudWatch 6 GB vs live window 2 GB: sized on CloudWatch, both kept
+        self.assertEqual((peaks[self.P + 'source'], peaks[self.P + 'memory_gb']), ('cloudwatch+live', 6.0))
+        self.assertEqual(peaks[wp.LIVE_PREFIX + 'memory_gb'], 2.0)
+        self.assertEqual(peaks[wp.CLOUDWATCH_PREFIX + 'memory_gb'], 6.0)
+        self.assertIn('memory_gb=cloudwatch', peaks[self.P + 'sizing_from'])
 
     def test_cloudwatch_failure_falls_back_to_live_samples(self):
         peaks = ia.collect_peaks(FakeSampler(), 'cloudwatch', 'redis.internal.example.com', 14, None, 'us-east-1',

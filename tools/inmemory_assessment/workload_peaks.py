@@ -460,6 +460,55 @@ def cluster_peaks(series, window, percentile='p99'):
     return {PEAK_PREFIX + k: v for k, v in out.items()}
 
 
+CLOUDWATCH_PREFIX = 'summary_metric_cloudwatch_peak_'
+LIVE_PREFIX = 'summary_metric_live_peak_'
+# (busiest-shard or busiest-node field, cluster-total field or None)
+_COMBINED = [('memory_gb_busiest_shard', 'memory_gb'), ('ops_sec_busiest_shard', 'ops_sec'),
+             ('engine_cpu_pct', None), ('network_gbps_busiest_node', 'network_gbps'),
+             ('connections_max', None)]
+
+
+def combine_peaks(cloudwatch, live):
+    """CloudWatch and live-window peaks -> sizing peaks, the higher of the two per metric.
+
+    Both sets are kept for the report, under summary_metric_cloudwatch_peak_* and
+    summary_metric_live_peak_*. CloudWatch history catches peaks outside the window; the
+    live samples catch a spike inside it that an hourly maximum from CloudWatch has not yet
+    published. Cluster totals are recomputed as busiest shard x the CloudWatch shard count,
+    which comes from the ElastiCache API rather than from the nodes the tool reached.
+    """
+    def strip(peaks):
+        return {k[len(PEAK_PREFIX):]: v for k, v in peaks.items() if k.startswith(PEAK_PREFIX)}
+
+    cw, lv = strip(cloudwatch), strip(live)
+    if not lv or lv.get('memory_gb') is None:
+        return dict(cloudwatch)
+    out = dict(cw)
+    shards = cw.get('shards') or lv.get('shards') or 1
+    drivers = []
+    for field, total in _COMBINED:
+        a, b = cw.get(field), lv.get(field)
+        if a is None and b is None:
+            continue
+        use_live = a is None or (b is not None and b > a)
+        out[field] = b if use_live else a
+        name = field.replace('_busiest_shard', '').replace('_busiest_node', '')
+        drivers.append('{}={}'.format(name, 'live' if use_live else 'cloudwatch'))
+        if total:
+            out[total] = round(out[field] * shards, 4)
+        if field == 'engine_cpu_pct':
+            src = lv if use_live else cw
+            for k in ('engine_cpu_node', 'engine_cpu_method', 'engine_cpu_from_host_cpu'):
+                out[k] = src.get(k)
+    out['source'] = 'cloudwatch+live'
+    out['shards'] = shards
+    out['sizing_from'] = ', '.join(drivers)
+    result = {PEAK_PREFIX + k: v for k, v in out.items()}
+    result.update({CLOUDWATCH_PREFIX + k: v for k, v in cw.items()})
+    result.update({LIVE_PREFIX + k: v for k, v in lv.items()})
+    return result
+
+
 def is_ip(host):
     try:
         ipaddress.ip_address(host)

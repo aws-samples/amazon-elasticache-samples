@@ -339,5 +339,53 @@ class CloudWatchTest(unittest.TestCase):
         self.assertIs(wp.SOURCES['cloudwatch'], wp.CloudWatchSource)
 
 
+def peaks(**kw):
+    return {wp.PEAK_PREFIX + k: v for k, v in kw.items()}
+
+
+class CombineTest(unittest.TestCase):
+    P, CW, LV = wp.PEAK_PREFIX, wp.CLOUDWATCH_PREFIX, wp.LIVE_PREFIX
+
+    def cw(self):
+        return peaks(source='cloudwatch', shards=3, window_days=28, memory_gb_busiest_shard=5.0, memory_gb=15.0,
+                     ops_sec_busiest_shard=40_000.0, ops_sec=120_000.0, engine_cpu_pct=55.0,
+                     engine_cpu_node='rg-0001-001/0001', engine_cpu_method='EngineCPUUtilization',
+                     network_gbps_busiest_node=0.8, network_gbps=2.4, connections_max=300)
+
+    def test_higher_of_the_two_per_metric(self):
+        live = peaks(source='live', shards=3, memory_gb_busiest_shard=5.2, memory_gb=15.6,
+                     ops_sec_busiest_shard=90_000.0, ops_sec=270_000.0, engine_cpu_pct=30.0,
+                     engine_cpu_node='10.0.0.1:6379', engine_cpu_method='main_thread_cpu',
+                     network_gbps_busiest_node=0.5, network_gbps=1.5, connections_max=310)
+        out = wp.combine_peaks(self.cw(), live)
+        P = self.P
+        self.assertEqual(out[P + 'source'], 'cloudwatch+live')
+        self.assertEqual((out[P + 'memory_gb_busiest_shard'], out[P + 'memory_gb']), (5.2, 15.6))
+        self.assertEqual((out[P + 'ops_sec_busiest_shard'], out[P + 'ops_sec']), (90_000.0, 270_000.0))
+        self.assertEqual((out[P + 'engine_cpu_pct'], out[P + 'engine_cpu_method']), (55.0, 'EngineCPUUtilization'))
+        self.assertEqual(out[P + 'network_gbps'], 2.4)
+        self.assertEqual(out[P + 'sizing_from'],
+                         'memory_gb=live, ops_sec=live, engine_cpu_pct=cloudwatch, network_gbps=cloudwatch, '
+                         'connections_max=live')
+        self.assertEqual(out[self.CW + 'ops_sec'], 120_000.0, 'CloudWatch set kept as it was')
+        self.assertEqual(out[self.LV + 'ops_sec'], 270_000.0, 'live set kept as it was')
+        self.assertEqual(out[P + 'window_days'], 28)
+
+    def test_totals_use_the_cloudwatch_shard_count(self):
+        live = peaks(source='live', shards=1, memory_gb_busiest_shard=6.0, memory_gb=6.0)
+        out = wp.combine_peaks(self.cw(), live)
+        self.assertEqual((out[self.P + 'shards'], out[self.P + 'memory_gb']), (3, 18.0))
+
+    def test_missing_live_values_keep_cloudwatch(self):
+        live = peaks(source='live', shards=3, memory_gb_busiest_shard=1.0, memory_gb=3.0, engine_cpu_pct=None)
+        out = wp.combine_peaks(self.cw(), live)
+        self.assertEqual(out[self.P + 'engine_cpu_pct'], 55.0)
+        self.assertEqual(out[self.P + 'memory_gb'], 15.0)
+
+    def test_no_live_samples_returns_cloudwatch_unchanged(self):
+        self.assertEqual(wp.combine_peaks(self.cw(), {}), self.cw())
+        self.assertEqual(wp.combine_peaks(self.cw(), peaks(source='live', memory_gb=None)), self.cw())
+
+
 if __name__ == '__main__':
     unittest.main()

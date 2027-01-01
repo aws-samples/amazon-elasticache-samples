@@ -208,7 +208,7 @@ on them and states the source in the report:
 
 | Field | Meaning |
 |---|---|
-| `summary_metric_peak_source` | `live` (INFO samples) or `cloudwatch` |
+| `summary_metric_peak_source` | `live` (INFO samples), or `cloudwatch+live` with `--metrics-source cloudwatch` |
 | `summary_metric_peak_memory_gb` | Peak memory of the busiest shard × shard count |
 | `summary_metric_peak_ops_sec` | p99 ops/sec of the busiest shard × shard count |
 | `summary_metric_peak_engine_cpu_pct` | p99 load on the busiest node's main engine thread, % of one core |
@@ -217,6 +217,11 @@ on them and states the source in the report:
 The busiest shard is treated as typical, so key skew is not averaged away. For live samples the
 main-thread load comes from `used_active_time_main_thread` (Valkey 9.1+), else
 `used_cpu_*_main_thread`, else whole-process CPU, which errs high; the method used is recorded.
+
+**Node choice.** The advisor's shard calculation compares every current-generation node family
+and size in the region (newest generation of each, no data-tiering nodes, burstable nodes only
+for development and test), gives each the shard count that covers memory, engine CPU and network,
+and ranks them by On-Demand monthly cost with two replicas per shard.
 
 **CPU sizing.** Valkey and Redis OSS run commands on one main thread per node, so a larger node
 does not add command capacity per shard; more shards do. With measured engine CPU the advisor
@@ -234,10 +239,17 @@ inmemory_assessment --host clustercfg.orders.abc123.use1.cache.amazonaws.com --t
   --metrics-source cloudwatch --aws-region us-east-1 --history-days 28
 ```
 
+CloudWatch and the live samples are used together. The live samples are still taken through
+the window, and sizing takes the higher of the two for each metric (`summary_metric_peak_source`
+is `cloudwatch+live`, and `summary_metric_peak_sizing_from` says which source set each one). Both
+sets are kept as `summary_metric_cloudwatch_peak_*` and `summary_metric_live_peak_*`, and the
+console and the advisor's report show them side by side. History catches peaks outside the
+window; the live samples catch a spike during it that CloudWatch has not yet published.
+
 It needs AWS credentials allowing `elasticache:DescribeReplicationGroups` (or
 `DescribeCacheClusters`) and `cloudwatch:GetMetricData`. If CloudWatch cannot be read, the run
 continues on live samples and records why in `summary_metric_peak_fallback_reason`. The connection
-to the cluster is still needed for the command inventory and compatibility checks.
+to the cluster is always needed: the command inventory and compatibility checks come from `INFO`.
 
 Other observability backends can be added as a `MetricsSource` in `workload_peaks.py`.
 

@@ -95,10 +95,19 @@ def parse_migration_assessment(file_path: str) -> dict:
     peak_prefix = 'summary_metric_peak_'
     peaks = {k[len(peak_prefix):]: v for k, v in cluster.items() if k.startswith(peak_prefix)}
     result['peaks'] = peaks or None
+    # With CloudWatch, both peak sets are kept so the report can show them side by side.
+    for name, prefix in (('cloudwatch_peaks', 'summary_metric_cloudwatch_peak_'),
+                         ('live_window_peaks', 'summary_metric_live_peak_')):
+        found = {k[len(prefix):]: v for k, v in cluster.items() if k.startswith(prefix)}
+        result[name] = found or None
     # Engine CPU was measured on the shards of the peak source, so scale by that count.
     result['current_shards'] = (peaks or {}).get('shards') or cluster.get('primaries')
     if peaks and peaks.get('memory_gb') is not None:
-        if peaks.get('source') == 'cloudwatch':
+        if peaks.get('source') == 'cloudwatch+live':
+            basis = ('CloudWatch ({} days, {} of hourly peaks) and live INFO samples through the '
+                     'measurement window, the higher of the two per metric ({})').format(
+                peaks.get('window_days'), peaks.get('percentile'), peaks.get('sizing_from'))
+        elif peaks.get('source') == 'cloudwatch':
             basis = 'CloudWatch, {} days, {} of hourly peaks'.format(peaks.get('window_days'), peaks.get('percentile'))
         else:
             basis = 'live INFO samples during the measurement window ({}, {} samples per node)'.format(
@@ -1190,6 +1199,11 @@ When given a migration assessment file:
    - Workload Summary (table format)
      * Include a "Peak (sizing basis)" row: peak memory, ops/sec, engine CPU and bandwidth from
        the peaks, with sizing_basis. Then the window figures below.
+     * If cloudwatch_peaks and live_window_peaks are both present, add a small table right after
+       the Workload Summary: rows Memory, Ops/sec, Engine CPU, Network (busiest shard or node);
+       columns CloudWatch history, Live window, Used for sizing. Say sizing takes the higher of the
+       two for each metric, and note any metric where the live window exceeded the history (a
+       spike during the assessment, or a workload that grew).
      * Keep this to the OBSERVED workload: memory, ops/sec (read/write split), avg bytes per
        operation, bandwidth, key count, engine version, cluster topology, eviction policy.
      * INCLUDE TWO SEPARATE ROWS for commands, because the two answer different questions and
