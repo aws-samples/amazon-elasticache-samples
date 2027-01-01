@@ -30,7 +30,7 @@ setup(
         'Documentation': 'https://github.com/aws-samples/amazon-elasticache-samples/blob/main/tools/inmemory_assessment/README.md',
     },
     license='MIT',
-    py_modules=['inmemory_assessment', 'inmemory_assessment_metadata'],
+    py_modules=['inmemory_assessment', 'inmemory_assessment_metadata', 'workload_peaks'],
     python_requires='>=3.8',
     install_requires=requirements,
     entry_points={

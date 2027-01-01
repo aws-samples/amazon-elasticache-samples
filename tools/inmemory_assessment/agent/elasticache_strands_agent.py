@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from strands import Agent, tool
 
@@ -87,6 +88,50 @@ def parse_migration_assessment(file_path: str) -> dict:
     result['source_engine'] = parts[0] if parts else 'Unknown'
     result['source_version'] = parts[1] if len(parts) > 1 else 'Unknown'
     
+    # --- Peaks for sizing -------------------------------------------------------------
+    # Newer assessments record summary_metric_peak_* fields: p99 peaks from CloudWatch
+    # history (ElastiCache sources) or from INFO samples taken through the window. Size on
+    # those; fall back to the window averages for older assessment files.
+    peak_prefix = 'summary_metric_peak_'
+    peaks = {k[len(peak_prefix):]: v for k, v in cluster.items() if k.startswith(peak_prefix)}
+    result['peaks'] = peaks or None
+    # With CloudWatch, both peak sets are kept so the report can show them side by side.
+    for name, prefix in (('cloudwatch_peaks', 'summary_metric_cloudwatch_peak_'),
+                         ('live_window_peaks', 'summary_metric_live_peak_')):
+        found = {k[len(prefix):]: v for k, v in cluster.items() if k.startswith(prefix)}
+        result[name] = found or None
+    # Engine CPU was measured on the shards of the peak source, so scale by that count.
+    result['current_shards'] = (peaks or {}).get('shards') or cluster.get('primaries')
+    if peaks and peaks.get('memory_gb') is not None:
+        if peaks.get('source') == 'cloudwatch+live':
+            basis = ('CloudWatch ({} days, {} of hourly peaks) and live INFO samples through the '
+                     'measurement window, the higher of the two per metric ({})').format(
+                peaks.get('window_days'), peaks.get('percentile'), peaks.get('sizing_from'))
+        elif peaks.get('source') == 'cloudwatch':
+            basis = 'CloudWatch, {} days, {} of hourly peaks'.format(peaks.get('window_days'), peaks.get('percentile'))
+        else:
+            basis = 'live INFO samples during the measurement window ({}, {} samples per node)'.format(
+                peaks.get('percentile'), peaks.get('samples_per_node'))
+        result['sizing_basis'] = basis
+        result['memory_gb_for_sizing'] = max(v for v in (peaks.get('memory_gb'), result['memory_gb']) if v is not None)
+        result['ops_sec_for_sizing'] = peaks.get('ops_sec') if peaks.get('ops_sec') is not None else result['total_ops_sec']
+        result['bandwidth_gbps_for_sizing'] = (peaks.get('network_gbps') if peaks.get('network_gbps') is not None
+                                               else result['total_bandwidth_gbps'])
+        result['engine_cpu_pct_peak'] = peaks.get('engine_cpu_pct')
+    else:
+        result['sizing_basis'] = 'measurement-window averages (this assessment recorded no peaks)'
+        result['memory_gb_for_sizing'] = result['memory_gb']
+        result['ops_sec_for_sizing'] = result['total_ops_sec']
+        result['bandwidth_gbps_for_sizing'] = result['total_bandwidth_gbps']
+        result['engine_cpu_pct_peak'] = None
+    result['sizing_inputs_note'] = (
+        'Pass memory_gb_for_sizing, ops_sec_for_sizing, bandwidth_gbps_for_sizing, '
+        'engine_cpu_pct_peak and current_shards to calculate_shard_recommendation, and state '
+        'sizing_basis in the Sizing Note. Peaks are the busiest shard times the shard count, so '
+        'key skew is not averaged away. engine_cpu_pct_peak is the busiest node\'s main engine '
+        'thread as a percent of one core.'
+    )
+
     # Flag any missing critical fields
     missing = [k for k in ['memory_gb', 'total_ops_sec'] if result[k] is None]
     if missing:
@@ -452,6 +497,10 @@ def get_elasticache_instance_types(region: str = None) -> dict:
             next_token = response['NextToken']
         
         instance_types = {}
+        hourly_prices = {}
+        # Plain node-hours: 'NodeUsage:cache.x' (us-east-1) or 'USW2-NodeUsage:cache.x'.
+        # Not the SyncDurability, Outpost or Extended Support SKUs of the same node type.
+        plain_node_usage = re.compile(r'^(?:[A-Z]+\d*-)?NodeUsage:cache\.')
         for price_item in all_price_items:
             product = json.loads(price_item)
             attrs = product['product']['attributes']
@@ -459,6 +508,16 @@ def get_elasticache_instance_types(region: str = None) -> dict:
             instance_type = attrs.get('instanceType')
             if not instance_type or not instance_type.startswith('cache.'):
                 continue
+
+            if plain_node_usage.match(attrs.get('usagetype', '')):
+                for term in product.get('terms', {}).get('OnDemand', {}).values():
+                    for dim in term.get('priceDimensions', {}).values():
+                        try:
+                            usd = float(dim.get('pricePerUnit', {}).get('USD', 0) or 0)
+                        except (TypeError, ValueError):
+                            usd = 0.0
+                        if usd > 0:
+                            hourly_prices[instance_type] = usd
             
             # Skip if this SKU doesn't have memory/vcpu (extended support, etc.)
             if 'memory' not in attrs or 'vcpu' not in attrs:
@@ -511,9 +570,14 @@ def get_elasticache_instance_types(region: str = None) -> dict:
                 'memory_gb': memory_gb,
                 'network_gbps': network_gbps,
                 'network_performance': network_perf,
+                'network_burst': network_perf.lower().startswith('up to'),
                 'instance_family': instance_family,
                 'current_generation': is_current_gen
             }
+
+        # On-Demand price per node-hour, so options can be ranked by cost.
+        for instance_type, spec in instance_types.items():
+            spec['hourly_usd'] = hourly_prices.get(instance_type)
         
         # Sort by instance family, then by generation (newer first), then by name
         family_order = {
@@ -544,50 +608,108 @@ def get_elasticache_instance_types(region: str = None) -> dict:
     except Exception as e:
         return {'error': f'Failed to fetch instance types: {str(e)}'}
 
+# Engine CPU: commands run on one main thread per node, so a shard's command capacity is
+# one core however many vCPUs the node has. Nodes with 4+ vCPUs move network I/O off that
+# thread (enhanced I/O), which lets the same core process more commands.
+ENGINE_CPU_TARGET_PCT = 65.0          # busiest node's main thread after resizing
+SINGLE_THREAD_OPS = 100_000            # simple GET/SET per main thread, no I/O offload
+ENHANCED_IO_FACTOR = 2.0               # nodes with 4+ vCPUs
+FEWER_IO_THREADS_FACTOR = 1.5          # measured CPU applied to a node with fewer than 4 vCPUs
+NETWORK_FIXED_FRACTION = 0.70          # of a fixed bandwidth figure
+NETWORK_BURST_FRACTION = 0.40          # of an "Up to" figure: a burst rate, not a baseline
+REPLICAS_PER_SHARD = 2
+HOURS_PER_MONTH = 730
+_SIZE_ORDER = ['micro', 'small', 'medium', 'large', 'xlarge', '2xlarge', '4xlarge', '8xlarge',
+               '12xlarge', '16xlarge', '24xlarge', '48xlarge']
+
+
+def _family(instance_type):
+    """cache.r8g.xlarge -> ('r8g', 'r', 8)."""
+    import re as _re
+    family = instance_type.split('.')[1] if instance_type.count('.') >= 2 else ''
+    match = _re.match(r'([a-z]+?)(\d+)', family)
+    return family, (match.group(1) if match else family[:1]), (int(match.group(2)) if match else 0)
+
+
+_CATALOG_CACHE = {}
+
+
+def _region_catalog(region):
+    """Every node type with specs and price for a region, fetched once per run."""
+    if region not in _CATALOG_CACHE:
+        data = get_elasticache_instance_types(region)  # strands tools stay plain callables
+        _CATALOG_CACHE[region] = {} if not isinstance(data, dict) or 'error' in data else data
+    return _CATALOG_CACHE[region]
+
+
+def _size_index(size):
+    return _SIZE_ORDER.index(size) if size in _SIZE_ORDER else len(_SIZE_ORDER)
+
+
+def _candidates(instance_types_data, allow_burstable):
+    """Current-generation node types, newest generation per family line and size.
+
+    A family line is the class letter plus any suffix after the generation, ignoring the
+    processor letter (g for Graviton): r8g replaces r7g, r6g and r5 at each size, m8g
+    replaces m5, c8gn replaces c7gn, t4g replaces t3. Data-tiering nodes (r6gd) are left
+    out: their memory includes SSD. Burstable t nodes only when allowed.
+    """
+    import re as _re
+    newest = {}
+    for name, spec in instance_types_data.items():
+        if not name.startswith('cache.') or spec.get('current_generation') is False:
+            continue
+        family, letter, generation = _family(name)
+        if family.endswith('gd') or not spec.get('vcpu') or not spec.get('memory_gb'):
+            continue
+        if letter == 't' and not allow_burstable:
+            continue
+        line = letter + _re.sub(r'^[a-z]+\d+', '', family).replace('g', '')  # r8g/r5 -> r, c7gn -> cn
+        size = name.split('.')[-1]
+        best = newest.get((line, size))
+        if best is None or generation > best['generation']:
+            newest[(line, size)] = {
+                'instance_type': name, 'size': size, 'generation': generation,
+                'memory_gb': spec['memory_gb'], 'vcpus': spec['vcpu'],
+                'network_gbps': spec.get('network_gbps'),
+                'network_burst': spec.get('network_burst', False),
+                'hourly_usd': spec.get('hourly_usd'),
+            }
+    return list(newest.values())
+
+
 @tool
-def calculate_shard_recommendation(memory_gb: float, ops_sec: float, bandwidth_gbps: float, write_ops_sec: float = 0, instance_types_data: dict = None, ecpu_complexity_factor: float = 1.0) -> dict:
-    """Calculate recommended number of shards and suggest instance sizes for optimal balance.
-    
-    Finds the sweet spot between horizontal (more shards) and vertical (larger instances) scaling.
-    Uses actual instance data from get_elasticache_instance_types if provided.
-    
+def calculate_shard_recommendation(memory_gb: float, ops_sec: float, bandwidth_gbps: float, write_ops_sec: float = 0, instance_types_data: dict = None, ecpu_complexity_factor: float = 1.0, engine_cpu_pct: float = None, current_shards: int = None, allow_burstable: bool = False, region: str = None) -> dict:
+    """Find the cheapest node type and shard count that carries the workload.
+
+    Every current-generation node family and size returned by get_elasticache_instance_types
+    is considered (newest generation per family line and size). Each option gets the shard
+    count that covers memory, engine CPU and network together, and options are ranked by
+    On-Demand monthly cost (primary + 2 replicas per shard). Pass the peak inputs from
+    parse_migration_assessment (memory_gb_for_sizing, ops_sec_for_sizing,
+    bandwidth_gbps_for_sizing, engine_cpu_pct_peak, current_shards).
+
     Args:
-        ecpu_complexity_factor: Workload complexity from assessment JSON (1.0 = all simple GET/SET,
-            higher = heavier commands like EVAL/SORT). Adjusts the 100K ops/vCPU baseline down.
-    
+        engine_cpu_pct: Peak load on the busiest node's main engine thread, percent of one
+            core. When given with current_shards, CPU is sized from it: shards needed =
+            engine_cpu_pct x current_shards / 65.
+        current_shards: Shard (primary) count the engine CPU was measured on.
+        ecpu_complexity_factor: Workload complexity (1.0 = all simple GET/SET). Used only when
+            engine CPU was not measured, to scale the per-shard ops estimate down.
+        allow_burstable: Include burstable t nodes. Only for development and test: they
+            throttle once CPU credits run out.
+        region: AWS region. When given, the tool loads every node type and price for the
+            region itself, so no family or size is left out; instance_types_data is then
+            used only if that lookup fails.
+
     Returns write ratio information so the model can assess if BGSAVE overhead (1.3x-2x) is needed.
     """
     # Calculate write ratio
     write_ratio = (write_ops_sec / ops_sec * 100) if ops_sec > 0 else 0
-    
-    # If instance data provided, use it; otherwise use fallback values
-    if instance_types_data:
-        import re as _re
-        # Extract memory-optimized instances (r-family, any generation).
-        # When multiple generations expose the same size (e.g. cache.r7g.2xlarge
-        # AND cache.r8g.2xlarge), keep the NEWEST generation for that size so we
-        # never recommend an older generation when a newer one is available.
-        by_size = {}
-        for instance_name, specs in instance_types_data.items():
-            # Match cache.rXg.* pattern (r7g, r8g, r9g, etc.)
-            if instance_name.startswith('cache.r') and 'g.' in instance_name:
-                size = instance_name.split('.')[-1]
-                if size not in ['xlarge', '2xlarge', '4xlarge', '8xlarge', '12xlarge', '16xlarge']:
-                    continue
-                gen_match = _re.search(r'cache\.[a-z](\d+)', instance_name)
-                generation = int(gen_match.group(1)) if gen_match else 0
-                existing = by_size.get(size)
-                if existing is None or generation > existing['generation']:
-                    by_size[size] = {
-                        'instance_type': instance_name,
-                        'size': size,
-                        'generation': generation,
-                        'memory_gb': specs['memory_gb'],
-                        'vcpus': specs['vcpu'],
-                        'network_gbps': specs['network_gbps']
-                    }
-        instance_options = list(by_size.values())
-    else:
+
+    catalog = (_region_catalog(region) if region else None) or instance_types_data
+    instance_options = _candidates(catalog, allow_burstable) if catalog else []
+    if not instance_options:
         # Fallback: r7g family values (for when API data not available)
         instance_options = [
             {'instance_type': 'cache.r7g.xlarge',   'size': 'xlarge',   'generation': 7, 'memory_gb': 26,  'vcpus': 4,  'network_gbps': 10},
@@ -597,7 +719,9 @@ def calculate_shard_recommendation(memory_gb: float, ops_sec: float, bandwidth_g
             {'instance_type': 'cache.r7g.12xlarge', 'size': '12xlarge', 'generation': 7, 'memory_gb': 314, 'vcpus': 48, 'network_gbps': 20},
             {'instance_type': 'cache.r7g.16xlarge', 'size': '16xlarge', 'generation': 7, 'memory_gb': 419, 'vcpus': 64, 'network_gbps': 25},
         ]
-    
+
+    measured_cpu = engine_cpu_pct is not None and bool(current_shards)
+    complexity = max(1.0, ecpu_complexity_factor or 1.0)
     recommendations = []
     for instance in instance_options:
         # Size against USABLE memory, not total node memory.
@@ -610,27 +734,47 @@ def calculate_shard_recommendation(memory_gb: float, ops_sec: float, bandwidth_g
         # separate write-ratio memory multiplier on top of this — that double-counts the
         # same headroom and pushes the recommendation a size larger than needed.
         usable_memory_gb = instance['memory_gb'] * 0.75
-        shards_needed = max(1, int(memory_gb / usable_memory_gb) +
-                           (1 if memory_gb % usable_memory_gb > 0 else 0))
+        demand = {'memory': memory_gb / usable_memory_gb}
+
+        # Command capacity of ONE shard: one main engine thread, not vCPUs x a per-core rate.
+        enhanced_io = instance['vcpus'] >= 4
+        estimated_rps_capacity = int(SINGLE_THREAD_OPS * (ENHANCED_IO_FACTOR if enhanced_io else 1.0) / complexity)
+        if measured_cpu:
+            load = engine_cpu_pct * current_shards
+            if not enhanced_io:
+                # Without I/O threads the main thread also does the network work.
+                load *= FEWER_IO_THREADS_FACTOR
+            demand['cpu'] = load / ENGINE_CPU_TARGET_PCT
+            cpu_basis = 'measured engine CPU'
+        else:
+            demand['cpu'] = (ops_sec or 0) / estimated_rps_capacity
+            cpu_basis = 'ops/sec estimate (engine CPU not measured)'
+        network_limit = None
+        if instance.get('network_gbps'):
+            share = NETWORK_BURST_FRACTION if instance.get('network_burst') else NETWORK_FIXED_FRACTION
+            network_limit = instance['network_gbps'] * share
+            demand['network'] = (bandwidth_gbps or 0) / network_limit
+        # Demand is in shards of this node type (1.4 = 1.4 shards); round each up.
+        shards_by_dimension = {k: max(1, math.ceil(v - 1e-9)) for k, v in demand.items()}
+        shards_needed = max(shards_by_dimension.values())
+        tightest = max(demand, key=demand.get)
+        total_nodes = shards_needed * (1 + REPLICAS_PER_SHARD)
+        hourly = instance.get('hourly_usd')
         
         # Calculate capacity per shard
         ops_per_shard = ops_sec / shards_needed
         bandwidth_per_shard = bandwidth_gbps / shards_needed
-        
-        # Estimate RPS capacity adjusted for command complexity
-        # Base: ~100K per vCPU for simple GET/SET. Divided by complexity factor for heavier workloads.
-        effective_ops_per_vcpu = int(100000 / max(1.0, ecpu_complexity_factor))
-        estimated_rps_capacity = instance['vcpus'] * effective_ops_per_vcpu
-        
-        # Check if this configuration can handle the workload
-        can_handle_ops = ops_per_shard <= estimated_rps_capacity
-        can_handle_bandwidth = bandwidth_per_shard <= instance['network_gbps']
         
         recommendations.append({
             'instance_type': instance.get('instance_type', f"cache.r7g.{instance['size']}"),
             'instance_size': instance['size'],
             'generation': instance.get('generation', 0),
             'shards': shards_needed,
+            'shards_by_dimension': shards_by_dimension,
+            # The dimension closest to its limit, and how much of the option's capacity it uses.
+            'limited_by': tightest,
+            'limited_by_utilization_pct': round(demand[tightest] / shards_needed * 100, 1),
+            'cpu_basis': cpu_basis,
             'memory_per_shard_gb': memory_gb / shards_needed,
             'node_memory_gb': instance['memory_gb'],
             'usable_memory_per_node_gb': round(usable_memory_gb, 2),
@@ -640,52 +784,75 @@ def calculate_shard_recommendation(memory_gb: float, ops_sec: float, bandwidth_g
             ) if usable_memory_gb else 0,
             'ops_per_shard': ops_per_shard,
             'bandwidth_per_shard_gbps': bandwidth_per_shard,
+            'network_limit_per_shard_gbps': round(network_limit, 3) if network_limit else None,
             'estimated_rps_capacity': estimated_rps_capacity,
-            'can_handle_ops': can_handle_ops,
-            'can_handle_bandwidth': can_handle_bandwidth,
+            'engine_cpu_per_shard_pct': round(engine_cpu_pct * current_shards / shards_needed
+                                              * (1 if enhanced_io else FEWER_IO_THREADS_FACTOR), 1)
+            if measured_cpu else None,
+            'enhanced_io': enhanced_io,
+            'can_handle_ops': True,
+            'can_handle_bandwidth': True,
             'vcpus': instance['vcpus'],
-            'total_nodes': shards_needed * 3  # primary + 2 replicas
+            'total_nodes': total_nodes,  # primary + 2 replicas
+            'hourly_usd_per_node': hourly,
+            'monthly_cost_usd': round(hourly * total_nodes * HOURS_PER_MONTH, 2) if hourly else None,
         })
     
-    # Find viable options
-    viable_options = [r for r in recommendations if r['can_handle_ops'] and r['can_handle_bandwidth']]
-    
-    # Prefer the SMALLEST viable option — the one with the fewest total nodes, then the
-    # smallest node. The data fitting in usable memory (after the 25% background-write
-    # reservation) is the test; high utilization of that usable memory is reported as
-    # headroom information rather than being treated as disqualifying.
-    _size_order = ['xlarge', '2xlarge', '4xlarge', '8xlarge', '12xlarge', '16xlarge']
+    # Every option carries the workload by construction (its shard count covers every
+    # dimension). Rank by On-Demand monthly cost when prices are known; otherwise by fewest
+    # nodes, then the smallest node. Ties on cost go to fewer nodes, then more memory headroom.
+    priced = all(r['monthly_cost_usd'] for r in recommendations)
 
     def _rank(opt):
-        try:
-            size_idx = _size_order.index(opt['instance_size'])
-        except ValueError:
-            size_idx = len(_size_order)
-        return (opt['total_nodes'], size_idx)
+        if priced:
+            return (opt['monthly_cost_usd'], opt['total_nodes'], -opt['usable_memory_total_gb'])
+        return (opt['total_nodes'], _size_index(opt['instance_size']))
 
-    preferred = min(viable_options, key=_rank) if viable_options else recommendations[0]
+    recommendations.sort(key=_rank)
+    preferred = recommendations[0]
     
     return {
         'recommended_instance_type': preferred.get('instance_type', f"cache.r7g.{preferred['instance_size']}"),
         'recommended_instance_size': preferred['instance_size'],
         'recommended_generation': preferred.get('generation', 0),
         'recommended_shards': preferred['shards'],
+        'recommended_monthly_cost_usd': preferred['monthly_cost_usd'],
+        'ranked_by': 'On-Demand monthly cost' if priced else 'fewest nodes (no prices available)',
+        'shards_by_dimension': preferred['shards_by_dimension'],
+        'limited_by': preferred['limited_by'],
+        'limited_by_utilization_pct': preferred['limited_by_utilization_pct'],
+        'cpu_basis': preferred['cpu_basis'],
         'memory_per_shard_gb': preferred['memory_per_shard_gb'],
         'ops_per_shard': preferred['ops_per_shard'],
         'bandwidth_per_shard_gbps': preferred['bandwidth_per_shard_gbps'],
         'estimated_rps_capacity_per_shard': preferred['estimated_rps_capacity'],
+        'engine_cpu_per_shard_pct': preferred['engine_cpu_per_shard_pct'],
+        'engine_cpu_target_pct': ENGINE_CPU_TARGET_PCT,
         'total_nodes': preferred['total_nodes'],
         'write_ratio_percent': write_ratio,
         'write_ops_sec': write_ops_sec,
         'ecpu_complexity_factor': ecpu_complexity_factor,
-        'effective_ops_per_vcpu': effective_ops_per_vcpu,
+        'burstable_included': bool(allow_burstable),
+        'node_types_considered': len(instance_options),
+        # Cheapest first; the first few are the realistic alternatives to present.
         'all_options': recommendations,
         'note': (
-            'Recommendation balances horizontal scaling (more shards) with vertical scaling '
-            '(larger instances). Memory sizing ALREADY reserves 25% of each node for the '
-            'background write process, per AWS guidance, so shard counts are computed against '
-            'usable memory (node memory x 0.75). Do NOT apply an additional write-ratio memory '
-            'multiplier on top of this — that double-counts the same headroom.'
+            'Options cover every current-generation node family and size (newest generation per '
+            'family line and size, no data-tiering nodes{}), each with the shard count that covers '
+            'memory, engine CPU and network together (shards_by_dimension). all_options is sorted '
+            'by {}. Memory sizing ALREADY reserves 25% of each node for the background write '
+            'process, per AWS guidance (usable memory = node memory x 0.75); do NOT apply an '
+            'additional write-ratio memory multiplier. CPU: commands run on one main engine thread '
+            'per node, so a larger node does not add command capacity per shard; more shards do. '
+            'With measured engine CPU, shards = engine_cpu_pct x current_shards / {:.0f} (x {} on '
+            'nodes under 4 vCPUs, which have no I/O threads). Without it, one shard is estimated at '
+            '{:,} simple ops/sec ({:,} on 4+ vCPU nodes), divided by the complexity factor. '
+            'Network counts {:.0%} of an "Up to" bandwidth figure and {:.0%} of a fixed one.'.format(
+                '' if allow_burstable else ', no burstable t nodes',
+                'On-Demand monthly cost' if priced else 'fewest nodes',
+                ENGINE_CPU_TARGET_PCT, FEWER_IO_THREADS_FACTOR, SINGLE_THREAD_OPS,
+                int(SINGLE_THREAD_OPS * ENHANCED_IO_FACTOR), NETWORK_BURST_FRACTION,
+                NETWORK_FIXED_FRACTION)
         )
     }
 
@@ -972,11 +1139,18 @@ SIZING GUIDELINES (from AWS documentation):
   it sizes shards against usable memory (node memory × 0.75) and returns
   usable_memory_per_node_gb and memory_utilization_of_usable_pct. Do NOT apply an additional
   write-ratio memory multiplier on top of it. There is no 1.1x/1.3x/2x band to apply.
-- Ops/sec capacity depends on:
-  * Instance vCPUs (~100K RPS per core for simple GET/SET)
-  * Command complexity - use O(1) vs O(N) notation (e.g., GET is O(1), HGETALL is O(N))
-  * HGETALL, LRANGE, SORT are 50-100x more expensive than GET
-  * Enhanced I/O features (4+ vCPU instances)
+- Sizing inputs are PEAKS, not averages: use memory_gb_for_sizing, ops_sec_for_sizing,
+  bandwidth_gbps_for_sizing and engine_cpu_pct_peak from parse_migration_assessment, and say
+  which sizing_basis they came from (CloudWatch history or live samples). Only an old
+  assessment file without peaks falls back to window averages; say so when that happens.
+- CPU capacity is ONE main engine thread per shard. Valkey and Redis OSS execute commands on a
+  single main thread, so more vCPUs on a node do NOT multiply command capacity; more shards do.
+  * With measured engine CPU (engine_cpu_pct_peak, percent of one core on the busiest node),
+    shards needed for CPU = engine_cpu_pct_peak x current_shards / 65 (target 65% after resizing)
+  * Without it, one shard is estimated at ~100K simple ops/sec, ~200K on 4+ vCPU nodes where
+    enhanced I/O moves network work off the main thread, divided by the complexity factor
+  * Command complexity - use O(1) vs O(N) notation (e.g., GET is O(1), HGETALL is O(N));
+    HGETALL, LRANGE, SORT are 50-100x more expensive than GET
   * TLS enabled/disabled
 - Network bandwidth varies by instance type
 - Larger instances handle hot key spikes better
@@ -987,9 +1161,12 @@ SIZING GUIDELINES (from AWS documentation):
   * Up to 20% more memory per node at the same size (factor this into memory-based sharding math)
   * C8gn delivers up to 200 Gbps network bandwidth for network-intensive workloads
 - Instance selection:
+  * calculate_shard_recommendation already compares the R, M and C families at every size and
+    picks the cheapest that fits; use its choice. As a rule of thumb it lands on:
   * Memory-bound → R-family — prefer R8g (Graviton4); fall back to r7g/r6g only if R8g is unavailable in the region
   * Network-bound → M-family (M8g) or network-optimized C8gn (up to 200 Gbps); fall back to m7g/C7gn if unavailable
-  * CPU-bound → 4+ vCPU with Enhanced I/O
+  * Small workloads → the smallest node that fits (large, or a burstable t node for development and test)
+  * CPU-bound → more shards (cluster mode), on 4+ vCPU nodes for enhanced I/O; a bigger node alone does not add main-thread capacity
   * ALWAYS prefer the newest available generation returned by get_elasticache_instance_types. Do NOT
     default to an older generation (e.g. r7g) when a newer one (e.g. r8g) is present in the returned data —
     the tool returns live, region-specific availability.
@@ -1000,7 +1177,7 @@ SECURITY:
 
 When given a migration assessment file:
 1. Get latest Valkey version using get_latest_valkey_version
-2. Parse metrics using parse_migration_assessment (includes read_ops_sec and write_ops_sec)
+2. Parse metrics using parse_migration_assessment (includes read_ops_sec and write_ops_sec, the peak sizing inputs and sizing_basis)
 2a. ANALYSE COMMAND COMPATIBILITY NOW, before writing any section. From the
    parse_migration_assessment result, determine two constraints and carry them through the
    whole report:
@@ -1014,12 +1191,19 @@ When given a migration assessment file:
    These constraints must be reflected in the Deployment Type Comparison and Valkey version
    sections even though the DETAILED analysis is written later in Compatibility Notes.
 3. Get instance types using get_elasticache_instance_types
-4. Calculate sharding using calculate_shard_recommendation (pass write_ops_sec for ratio calculation, and pass ecpu_complexity_factor from parse_migration_assessment so capacity is adjusted for command mix)
+4. Calculate sharding using calculate_shard_recommendation (it compares every current-generation family and size and sorts all_options by On-Demand monthly cost; pass allow_burstable=True only when the customer says the workload is development or test). Pass region and do NOT pass instance_types_data: the tool loads every node type for the region itself, and a trimmed list would hide cheaper families. Pass memory_gb=memory_gb_for_sizing, ops_sec=ops_sec_for_sizing, bandwidth_gbps=bandwidth_gbps_for_sizing, engine_cpu_pct=engine_cpu_pct_peak and current_shards from parse_migration_assessment, plus write_ops_sec for the ratio and ecpu_complexity_factor for the command mix. Report shards_by_dimension and limited_by for the recommended option
 5. Validate each proposed option using validate_recommendation — if any issues are returned, revise the configuration before including it in the report
 6. MUST call estimate_cost for every node-based configuration option — include the estimated monthly cost in each option's table (label the row "Estimated Monthly Cost (On-Demand)"), and note Reserved Instances can save 30-55%
 7. MUST call estimate_serverless_cost using estimated_ecpus_sec and memory_gb from the assessment — include the serverless cost in the Deployment Type Comparison section
 8. Provide comprehensive recommendations in THIS EXACT section order:
    - Workload Summary (table format)
+     * Include a "Peak (sizing basis)" row: peak memory, ops/sec, engine CPU and bandwidth from
+       the peaks, with sizing_basis. Then the window figures below.
+     * If cloudwatch_peaks and live_window_peaks are both present, add a small table right after
+       the Workload Summary: rows Memory, Ops/sec, Engine CPU, Network (busiest shard or node);
+       columns CloudWatch history, Live window, Used for sizing. Say sizing takes the higher of the
+       two for each metric, and note any metric where the live window exceeded the history (a
+       spike during the assessment, or a workload that grew).
      * Keep this to the OBSERVED workload: memory, ops/sec (read/write split), avg bytes per
        operation, bandwidth, key count, engine version, cluster topology, eviction policy.
      * INCLUDE TWO SEPARATE ROWS for commands, because the two answer different questions and
@@ -1083,16 +1267,22 @@ When given a migration assessment file:
        and is wrong. Remaining headroom is capacity for DATA GROWTH, nothing else.
        IN EVERY OPTION TABLE include a "Memory Headroom" row: usable memory, how much is left
        after the data, and the utilization percentage.
-     * Ops/sec capacity note: ~100K RPS per vCPU for simple O(1) commands (GET, SET, HGET); complex O(N) commands (HGETALL, LRANGE, SORT) are significantly more expensive
-     * State the ECPU Complexity Factor here and what it did to the capacity figure. It is the average
-       cost of a command in the observed workload relative to a simple GET/SET, so the effective
-       capacity used was 100K ÷ complexity factor per vCPU. At 1.0 the workload is all simple O(1)
-       commands and the full ~100K per vCPU applies; above 1.0 the per-vCPU figure was reduced
-       accordingly. Show the arithmetic so the capacity number is traceable.
+     * SIZING BASIS — state where the numbers came from (sizing_basis): CloudWatch history with
+       its number of days, or live samples through the measurement window. State that memory is
+       the peak of the busiest shard times the shard count and ops/sec and bandwidth are p99
+       peaks, not averages.
+     * CPU MATH — commands run on one main engine thread per shard. If engine_cpu_pct_peak was
+       measured, show: "busiest node at X% of one core x N shards / 65% target = M shards". If it
+       was not, show the ops/sec estimate: ~100K simple ops/sec per shard (~200K on 4+ vCPU nodes
+       with enhanced I/O) ÷ complexity factor, and say that measured engine CPU (CloudWatch) would
+       be more accurate. Do NOT describe capacity as per vCPU.
+     * State the ECPU Complexity Factor here and what it did to the ops/sec estimate (it applies
+       only when engine CPU was not measured). Show the arithmetic so the capacity number is
+       traceable.
      * Network bandwidth limits vary by instance type
      * End with: <strong>⚠️ After deployment, monitor CloudWatch metrics and adjust based on actual usage patterns. These are starting-point recommendations — always validate with real production traffic.</strong>
      * You MAY add additional relevant sizing details (bandwidth, utilization targets, etc.) beyond the required items above
-     * Do NOT use eCPUs for node-based sizing — eCPUs are a serverless ElastiCache billing metric. For node-based, use ops/sec and vCPU count. For serverless, use the estimated_ecpus_sec from the assessment with estimate_serverless_cost tool.
+     * Do NOT use eCPUs for node-based sizing — eCPUs are a serverless ElastiCache billing metric. For node-based, use measured engine CPU or the ops/sec-per-shard estimate. For serverless, use the estimated_ecpus_sec from the assessment with estimate_serverless_cost tool.
    - Deployment Type Comparison (Node-based vs Serverless):
      * Present BOTH options with real pricing from tools
      * Show a comparison table with columns: Aspect | Node-Based | Serverless
@@ -1194,9 +1384,13 @@ When given a migration assessment file:
        - If you recommend an adjusted configuration, confirm it still satisfies memory, ops/sec and
          bandwidth per shard.
        Keep it to a few sentences. This is a consideration to raise, not a blocker.
-     * Option A: Balanced (mark as "Recommended Starting Point" or "✅ Recommended")
-     * Option B: More shards, smaller instances
-     * Option C: Fewer shards, larger instances
+     * Option A: the recommended_instance_type and recommended_shards from calculate_shard_recommendation
+       — the cheapest configuration that carries the peaks (mark as "Recommended Starting Point" or
+       "✅ Recommended"). Do not swap in a larger or memory-optimized node the tool did not pick.
+     * Option B: the next option from all_options with MORE shards on smaller nodes, if one exists
+     * Option C: the next option from all_options with FEWER shards on larger nodes, if one exists
+     * Take every option's node type and shard count from all_options, so each one is known to
+       carry the workload
      * IMPORTANT: After calling estimate_cost for ALL options, compare the total monthly costs. The option with the LOWEST total monthly cost gets a "Cost-Optimized" label. No other option gets this label. If Option A costs $22,942 and Option B costs $24,458, Option A gets the label — always compare the actual numbers.
      * Compare trade-offs for each option
      * Clearly indicate which option is the primary recommendation
@@ -1489,7 +1683,8 @@ IMPORTANT: Always end your recommendations with this EXACT disclaimer text (do n
 
 SIZING NOTE: Recommendations are based on AWS best practices:
 - Memory-based sharding, sized against usable memory after reserving 25% of each node for the background write process
-- Ops/sec capacity: ~100K RPS per vCPU for simple O(1) commands (GET, SET, HGET); complex O(N) commands (HGETALL, LRANGE, SORT) are significantly more expensive
+- Sized on peaks (p99 from CloudWatch history or live samples), not window averages
+- CPU capacity is one main engine thread per shard: measured engine CPU when available, otherwise ~100K simple ops/sec per shard (~200K with enhanced I/O on 4+ vCPU nodes); complex O(N) commands (HGETALL, LRANGE, SORT) are significantly more expensive
 - Network bandwidth limits vary by instance type (check instance specs)
 After deployment, monitor CloudWatch metrics and adjust based on actual usage patterns.<br><strong>⚠️ These are starting-point recommendations — always validate with real production traffic.</strong>"
 """
@@ -1542,10 +1737,16 @@ if __name__ == "__main__":
     # MaxTokensReachedException mid-generation.
     from strands.models.bedrock import BedrockModel
 
+    # The final report is one long generation; the default 60 s read timeout can expire
+    # before the model streams its first bytes, so allow up to 10 minutes per read.
+    from botocore.config import Config as BotoConfig
+
     bedrock_model = BedrockModel(
         model_id=args.model,
         region_name=args.region,
         max_tokens=args.max_tokens,
+        boto_client_config=BotoConfig(read_timeout=600, connect_timeout=30,
+                                      retries={'max_attempts': 3, 'mode': 'adaptive'}),
     )
 
     advisor = Agent(

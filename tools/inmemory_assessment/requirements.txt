@@ -1,3 +1,4 @@
 redis==6.2.0
 rich
 typer
+boto3
